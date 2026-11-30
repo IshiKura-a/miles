@@ -90,6 +90,7 @@ def resolve_mapping_origin_dir(mapping_path: str | Path) -> Path:
 
 def stage_local_mapping_dir(mapping_path: str | Path) -> Path:
     resolved = Path(mapping_path).resolve()
+    origin = resolve_mapping_origin_dir(resolved)
     local_root = Path(tempfile.gettempdir())
     target = resolved if resolved.is_relative_to(local_root) else local_root / f"gr_mapping_{resolved.name}"
     sentinel = target / STAGED_MAPPING_SENTINEL
@@ -98,7 +99,7 @@ def stage_local_mapping_dir(mapping_path: str | Path) -> Path:
             if not sentinel.is_file():
                 target.mkdir(parents=True, exist_ok=True)
                 for fname in COLUMNAR_INDEX_FILES:
-                    src = resolved / fname
+                    src = origin / fname
                     if not src.is_file():
                         raise FileNotFoundError(f"Columnar mapping file missing: {src}")
                     dst = target / fname
@@ -125,7 +126,7 @@ def stage_local_mapping_dir(mapping_path: str | Path) -> Path:
                         tmp_flags.replace(flags_dst)
                     finally:
                         tmp_flags.unlink(missing_ok=True)
-                sentinel.write_text(str(resolved), encoding="utf-8")
+                sentinel.write_text(str(origin), encoding="utf-8")
     return target
 
 
