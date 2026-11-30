@@ -6,7 +6,7 @@ the first host before launching:
 
     uv run --no-sync --env-file .env python -m \
         examples.experimental.generative_retriever.run_grpo_multinode_async \
-        --hosts node-0,node-1 --run-id gr-16gpu-001
+        --hosts node-0,node-1 --run-id gr-16gpu-001 --market-filter
 
 Each pair consists of a service/rollout node followed by a learner node.
 Only processes started for this run are stopped on exit.
@@ -165,7 +165,7 @@ def build_manifest(
         "num_rollout": args.num_rollout,
         "train_argv": build_multinode_train_args(
             args, addresses=addresses, bundle=local_bundle, prompt=alias,
-            checkpoint_dir=checkpoint_dir, resume=resume,
+            prompt_source=prompt, checkpoint_dir=checkpoint_dir, resume=resume,
         ),
         "runtime_env": build_multinode_runtime_env(
             checkpoint=checkpoint, qwen=qwen, slm_root=slm_root,
@@ -421,6 +421,7 @@ def main() -> None:
     parser.add_argument("--unique-anneal-warmup-ratio", type=float, default=ScriptArgs.unique_anneal_warmup_ratio)
     parser.add_argument("--micro-batch-size", type=int, default=ScriptArgs.micro_batch_size)
     parser.add_argument("--hbm-kw-memory-fraction", type=float, default=ScriptArgs.hbm_kw_memory_fraction)
+    parser.add_argument("--market-filter", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
@@ -469,6 +470,7 @@ def main() -> None:
         unique_anneal_warmup_ratio=cli.unique_anneal_warmup_ratio,
         micro_batch_size=cli.micro_batch_size,
         hbm_kw_memory_fraction=cli.hbm_kw_memory_fraction,
+        market_filter=cli.market_filter,
     )
     args = build_multinode_recipe(
         cli.run_id,

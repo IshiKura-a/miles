@@ -26,6 +26,7 @@ from examples.experimental.generative_retriever.runtime.training_common import (
     build_rollout_args,
     build_sglang_args,
     build_wandb_args,
+    detect_prompt_keys,
     resolve_rollout_steps,
 )
 
@@ -105,12 +106,23 @@ def build_multinode_train_args(
     addresses: list[str],
     bundle: Path,
     prompt: Path,
+    prompt_source: Path | None = None,
     checkpoint_dir: Path,
     resume: bool,
 ) -> list[str]:
+    schema_path = prompt_source if prompt_source is not None else prompt
+    input_key, label_key, metadata_key = (
+        detect_prompt_keys(schema_path) if schema_path.is_file() else ("query", "market", None)
+    )
     blocks = [
         build_learner_args(bundle=bundle, micro_batch_size=args.micro_batch_size),
-        build_rollout_args(args, prompt_path=prompt),
+        build_rollout_args(
+            args,
+            prompt_path=prompt,
+            input_key=input_key,
+            label_key=label_key,
+            metadata_key=metadata_key,
+        ),
         build_optimizer_args(args.lr) + build_algorithm_args(),
         [
             "--colocate",

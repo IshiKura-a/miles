@@ -19,6 +19,18 @@ from miles.utils.data import Dataset
 from miles.utils.types import Sample
 
 
+def extract_sample_market(sample: Sample) -> str | None:
+    """Extract normalized non-empty market string from ``Sample.metadata['market']`` or ``Sample.label``."""
+    meta = sample.metadata
+    if isinstance(meta, dict):
+        raw_mkt = meta.get("market")
+        if isinstance(raw_mkt, str) and raw_mkt.strip():
+            return raw_mkt.strip().upper()
+    if isinstance(sample.label, str) and sample.label.strip():
+        return sample.label.strip().upper()
+    return None
+
+
 class GRRolloutDataSource(RolloutDataSourceWithBuffer):
     def __init__(self, args: Any) -> None:
         if args.save and args.num_rollout is not None and args.num_rollout % args.update_weights_interval:
@@ -83,18 +95,29 @@ class GRRolloutDataSource(RolloutDataSourceWithBuffer):
             samples.append(group)
         return samples
 
-    def pop_prompt_batch(self, num_samples: int) -> tuple[list[str], int, int]:
-        """Advance dataset cursors identically to ``get_samples`` without allocating ``num_samples * G`` Samples."""
+    def pop_prompt_batch_with_markets(
+        self,
+        num_samples: int,
+    ) -> tuple[list[str], list[str | None], int, int]:
+        """Advance dataset cursors identically to ``get_samples`` and return ``(prompts, markets, g_idx, s_idx)``."""
         buffered = self._get_samples_from_buffer(num_samples)
         prompts: list[str] = [str(grp[0].prompt) for grp in buffered]
+        markets: list[str | None] = [extract_sample_market(grp[0]) for grp in buffered]
         remaining = num_samples - len(prompts)
         if remaining > 0:
-            prompts.extend(str(ps.prompt) for ps in self._consume_dataset_samples(remaining))
+            consumed = self._consume_dataset_samples(remaining)
+            prompts.extend(str(ps.prompt) for ps in consumed)
+            markets.extend(extract_sample_market(ps) for ps in consumed)
         start_group_idx = self.sample_group_index
         start_sample_idx = self.sample_index
         non_buffered = num_samples - len(buffered)
         self.sample_group_index += non_buffered
         self.sample_index += non_buffered * self.args.n_samples_per_prompt
+        return prompts, markets, start_group_idx, start_sample_idx
+
+    def pop_prompt_batch(self, num_samples: int) -> tuple[list[str], int, int]:
+        """Advance dataset cursors identically to ``get_samples`` without allocating ``num_samples * G`` Samples."""
+        prompts, _, start_group_idx, start_sample_idx = self.pop_prompt_batch_with_markets(num_samples)
         return prompts, start_group_idx, start_sample_idx
 
     def completed_position(self, rollout_id: int) -> int:

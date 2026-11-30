@@ -7,9 +7,12 @@ from pathlib import Path
 import shutil
 import tempfile
 import threading
+from typing import Any
 
 from filelock import FileLock
+import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from examples.experimental.generative_retriever.index.id_text_mapping import COLUMNAR_INDEX_FILES
@@ -20,18 +23,68 @@ from examples.experimental.generative_retriever.utils.paths import (
 )
 
 RESUME_OVERLAY_FILENAME = "gr_doc2k_resume_overlay.parquet"
-STAGED_MAPPING_SENTINEL = ".staged_arrow_ok"
+STAGED_MAPPING_SENTINEL = ".staged_arrow_v2_ok"
+KEYWORDS_ONLY_IPC_FILENAME = "keywords_only.arrow"
+KEYWORDS_MARKETS_IPC_FILENAME = "keywords_markets.arrow"
+KEYWORD_MKT_FLAGS_FILENAME = "kw_mkt_flags.u8.npy"
+
+MKT_FLAG_IN_NA = np.uint8(1)
+MKT_FLAG_HAS_ALL = np.uint8(2)
+MKT_FLAG_HAS_INTL_SPECIFIC = np.uint8(4)
+
+
+def build_keyword_market_flags(in_na_arr: np.ndarray, markets_col: pa.ChunkedArray) -> np.ndarray:
+    """Pack per-keyword ``(in_na, has_all, has_intl_specific)`` bitflags into ``uint8``."""
+    compute: Any = pc
+    has_all_expr = compute.or_(
+        compute.match_substring(markets_col, "-ALL"),
+        compute.or_(
+            compute.equal(markets_col, "ALL"),
+            compute.or_(
+                compute.starts_with(markets_col, "ALL,"),
+                compute.or_(
+                    compute.ends_with(markets_col, ",ALL"),
+                    compute.match_substring(markets_col, ",ALL,"),
+                ),
+            ),
+        ),
+    )
+    has_all = has_all_expr.to_numpy(zero_copy_only=False)
+    non_na_non_empty = compute.and_(
+        compute.not_equal(markets_col, ""),
+        compute.not_equal(markets_col, "NA"),
+    ).to_numpy(zero_copy_only=False)
+    has_intl_spec = np.logical_and(~has_all, non_na_non_empty)
+    return (
+        np.where(in_na_arr, MKT_FLAG_IN_NA, np.uint8(0))
+        | np.where(has_all, MKT_FLAG_HAS_ALL, np.uint8(0))
+        | np.where(has_intl_spec, MKT_FLAG_HAS_INTL_SPECIFIC, np.uint8(0))
+    )
+
+
+def _write_ipc_atomic(tbl: pa.Table, dst: Path) -> None:
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=dst.parent)
+    os.close(tmp_fd)
+    tmp_ipc = Path(tmp_name)
+    try:
+        with pa.OSFile(str(tmp_ipc), "wb") as sink:
+            with pa.ipc.new_file(sink, tbl.schema) as writer:
+                writer.write_table(tbl)
+        tmp_ipc.replace(dst)
+    finally:
+        tmp_ipc.unlink(missing_ok=True)
 
 
 def resolve_mapping_origin_dir(mapping_path: str | Path) -> Path:
     resolved = Path(os.path.expandvars(str(mapping_path))).resolve()
-    sentinel = resolved / STAGED_MAPPING_SENTINEL
-    if sentinel.is_file():
-        origin_text = sentinel.read_text(encoding="utf-8").strip()
-        if origin_text:
-            origin_path = Path(origin_text).resolve()
-            if origin_path.is_dir():
-                return origin_path
+    for sentinel_name in (STAGED_MAPPING_SENTINEL, ".staged_arrow_ok"):
+        sentinel = resolved / sentinel_name
+        if sentinel.is_file():
+            origin_text = sentinel.read_text(encoding="utf-8").strip()
+            if origin_text:
+                origin_path = Path(origin_text).resolve()
+                if origin_path.is_dir():
+                    return origin_path
     return resolved
 
 
@@ -51,16 +104,27 @@ def stage_local_mapping_dir(mapping_path: str | Path) -> Path:
                     dst = target / fname
                     if dst != src and (not dst.is_file() or dst.stat().st_size != src.stat().st_size):
                         atomic_stream_copy_file(src, dst)
-                ipc_dst = target / "keywords_only.arrow"
+                kw_parquet = target / "keywords.parquet"
+                ipc_dst = target / KEYWORDS_ONLY_IPC_FILENAME
                 if not ipc_dst.is_file():
-                    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".keywords_only.arrow.", dir=target)
+                    _write_ipc_atomic(pq.read_table(kw_parquet, columns=["keyword"]), ipc_dst)
+                mkt_ipc_dst = target / KEYWORDS_MARKETS_IPC_FILENAME
+                flags_dst = target / KEYWORD_MKT_FLAGS_FILENAME
+                if not mkt_ipc_dst.is_file() or not flags_dst.is_file():
+                    mkt_tbl = pq.read_table(kw_parquet, columns=["in_na", "markets"])
+                    in_na_arr = mkt_tbl.column("in_na").to_numpy(zero_copy_only=False)
+                    flags_arr = build_keyword_market_flags(in_na_arr, mkt_tbl.column("markets"))
+                    if not mkt_ipc_dst.is_file():
+                        _write_ipc_atomic(mkt_tbl.select(["markets"]), mkt_ipc_dst)
+                    tmp_fd, tmp_flag_name = tempfile.mkstemp(prefix=f".{flags_dst.name}.", dir=target)
                     os.close(tmp_fd)
-                    tmp_ipc = Path(tmp_name)
-                    tbl = pq.read_table(target / "keywords.parquet", columns=["keyword"])
-                    with pa.OSFile(str(tmp_ipc), "wb") as sink:
-                        with pa.ipc.new_file(sink, tbl.schema) as writer:
-                            writer.write_table(tbl)
-                    tmp_ipc.replace(ipc_dst)
+                    tmp_flags = Path(tmp_flag_name)
+                    try:
+                        with tmp_flags.open("wb") as f_out:
+                            np.save(f_out, flags_arr)
+                        tmp_flags.replace(flags_dst)
+                    finally:
+                        tmp_flags.unlink(missing_ok=True)
                 sentinel.write_text(str(resolved), encoding="utf-8")
     return target
 

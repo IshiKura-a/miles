@@ -74,6 +74,7 @@ class GRConfig:
     local_rollout_batch_size: int = 125
     tree_query_chunk_size: int = 128
     hbm_kw_memory_fraction: float = DEFAULT_HBM_KW_MEMORY_FRACTION
+    market_filter: bool = False
 
     def __post_init__(self) -> None:
         normalized_temps = parse_step_temperatures(self.step_temperatures)
@@ -90,6 +91,8 @@ class GRConfig:
             raise ValueError("unique_anneal_warmup_ratio must be in [0.0, 1.0)")
         if not (0.0 <= self.hbm_kw_memory_fraction < 1.0):
             raise ValueError("hbm_kw_memory_fraction must be in [0.0, 1.0)")
+        if not isinstance(self.market_filter, bool):
+            raise TypeError(f"market_filter must be a bool, got {type(self.market_filter)!r}")
 
     @property
     def doc2k_disabled(self) -> bool:

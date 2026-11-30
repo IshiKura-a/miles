@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import time
+from typing import cast
 
 import numpy as np
 import torch
@@ -16,6 +18,7 @@ from examples.experimental.generative_retriever.index.doc2k_voting import (
 )
 from examples.experimental.generative_retriever.reward.in_process_protocol import (
     IN_PROCESS_METRIC_KEYS,
+    baseline_cache_key,
 )
 from examples.experimental.generative_retriever.reward.precompiled_keywords import (
     BaselineKidSets,
@@ -174,6 +177,9 @@ def _reduce_edge_metrics_gpu(
         )
         base_raw = base_raw - (p_ref_pm + p_ref_sm)[pol_edge_v_gpu]
         centered_ub = unit_ub - u_ref[pol_edge_v_gpu]
+    else:
+        zeros_q = torch.zeros(n_valid, dtype=torch.float64, device=device)
+        p_ref_pm = p_ref_sm = u_ref = zeros_q
     base_rew = base_raw * inv_freq
     unit_ub_rew = centered_ub * inv_freq
 
@@ -212,6 +218,16 @@ def _reduce_edge_metrics_gpu(
     sample_sums = torch.zeros((n_samples, 27), dtype=torch.float64, device=device)
     if e_pol > 0:
         sample_sums.index_add_(0, pol_edge_s_gpu, edge_cols)
+        empty_mask_1d = pol_lens_gpu == 0
+        if bool(empty_mask_1d.any().item()):
+            sample_v_gpu = torch.div(
+                torch.arange(n_samples, device=device, dtype=torch.int64),
+                group_size,
+                rounding_mode="floor",
+            )
+            empty_v = sample_v_gpu[empty_mask_1d]
+            sample_sums[empty_mask_1d, 16] = -(p_ref_pm + p_ref_sm)[empty_v]
+            sample_sums[empty_mask_1d, 26] = -u_ref[empty_v]
 
     denom_f64 = docid_denominator_gpu(pol_lens_gpu.to(torch.float64))
     base_docid_np = (sample_sums[:, 16] / denom_f64).view(n_valid, group_size).detach().cpu().numpy().astype(np.float32)
@@ -327,8 +343,9 @@ def _lookup_policy_and_baseline_edges(
     mapping_engine: ResidentMapping,
     pol_valid_u32: np.ndarray,
     valid_queries: list[str],
+    valid_markets: list[str] | None,
     q_to_uidx: dict[str, int],
-    baseline_u32_by_q: dict[str, np.ndarray],
+    miss_entries: list[tuple[str, str, str | None, np.ndarray]],
     group_size: int,
     device: torch.device,
 ) -> tuple[np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor, list[str], np.ndarray, np.ndarray, torch.Tensor, torch.Tensor, int]:
@@ -336,6 +353,8 @@ def _lookup_policy_and_baseline_edges(
     pol_lens_np, pol_edge_s_np, pol_edge_kid_np = mapping_engine.lookup_flat_kids_csr(
         pol_valid_u32.reshape(-1),
         use_initial=False,
+        group_markets=valid_markets,
+        group_size=group_size,
     )
     e_pol = int(pol_edge_kid_np.shape[0])
     pol_edge_s_gpu = torch.from_numpy(pol_edge_s_np).to(device=device, non_blocking=True)
@@ -343,16 +362,19 @@ def _lookup_policy_and_baseline_edges(
     pol_edge_v_gpu = torch.div(pol_edge_s_gpu, group_size, rounding_mode="floor")
     pol_qk_gpu = (v_quidx_gpu[pol_edge_v_gpu] << 32) | pol_edge_kid_gpu
 
-    miss_q_list = list(baseline_u32_by_q.keys())
-    if miss_q_list:
-        base_u32_stack = np.stack([baseline_u32_by_q[q] for q in miss_q_list], axis=0)
+    miss_keys = [entry[0] for entry in miss_entries]
+    if miss_entries:
+        base_u32_stack = np.stack([entry[3] for entry in miss_entries], axis=0)
         b_cols = base_u32_stack.shape[1]
+        miss_markets = cast(list[str] | None, [entry[2] for entry in miss_entries] if valid_markets is not None else None)
         _, base_edge_s_np, base_edge_kid_np = mapping_engine.lookup_flat_kids_csr(
             base_u32_stack.reshape(-1),
             use_initial=True,
+            group_markets=miss_markets,
+            group_size=b_cols,
         )
         base_edge_m_np = base_edge_s_np // b_cols
-        miss_quidx_gpu = torch.as_tensor([q_to_uidx[q] for q in miss_q_list], dtype=torch.int64, device=device)
+        miss_quidx_gpu = torch.as_tensor([q_to_uidx[entry[1]] for entry in miss_entries], dtype=torch.int64, device=device)
         base_edge_m_gpu = torch.from_numpy(base_edge_m_np).to(device=device, non_blocking=True)
         base_edge_kid_gpu = torch.from_numpy(base_edge_kid_np).to(device=device, non_blocking=True)
         all_qk_gpu = torch.cat((pol_qk_gpu, (miss_quidx_gpu[base_edge_m_gpu] << 32) | base_edge_kid_gpu), dim=0)
@@ -366,7 +388,7 @@ def _lookup_policy_and_baseline_edges(
         pol_edge_s_gpu,
         pol_edge_v_gpu,
         pol_edge_kid_gpu,
-        miss_q_list,
+        miss_keys,
         base_edge_m_np,
         base_edge_kid_np,
         unique_qk_gpu,
@@ -381,6 +403,7 @@ def score_batch_gpu_vectorized(
     mapping_engine: ResidentMapping,
     baseline_kid_cache: LRUCache[str, BaselineKidSets],
     queries: list[str | None],
+    markets: Sequence[str | None] | None = None,
     pol_u32: np.ndarray,
     token_logprobs: torch.Tensor,
     baseline_u32_by_q: dict[str, np.ndarray],
@@ -392,12 +415,21 @@ def score_batch_gpu_vectorized(
     started = time.perf_counter()
     device = scorer.device
     batch_size, group_size = pol_u32.shape
+    if gr_config.market_filter and (markets is None or len(markets) != batch_size):
+        raise ValueError("score_batch_gpu_vectorized requires per-row markets when gr_config.market_filter=True")
     valid_rows: list[int] = []
     valid_queries: list[str] = []
+    valid_markets: list[str] | None = [] if gr_config.market_filter else None
     for idx, q in enumerate(queries):
         if q is not None:
             valid_rows.append(idx)
             valid_queries.append(q)
+            if valid_markets is not None:
+                assert markets is not None
+                raw_mkt = markets[idx]
+                if not isinstance(raw_mkt, str) or not raw_mkt.strip():
+                    raise ValueError(f"Empty market for valid rollout query at row {idx}: {q!r}")
+                valid_markets.append(raw_mkt.strip().upper())
     n_valid = len(valid_rows)
     if n_valid == 0:
         zeros_2d = np.zeros((batch_size, group_size), dtype=np.float32)
@@ -411,12 +443,28 @@ def score_batch_gpu_vectorized(
     unique_queries: list[str] = list(dict.fromkeys(valid_queries))
     q_to_uidx: dict[str, int] = {q: idx for idx, q in enumerate(unique_queries)}
     pol_valid_u32 = pol_u32[valid_rows]
+    valid_bkeys: list[str] = []
+    miss_entries: list[tuple[str, str, str | None, np.ndarray]] = []
+    seen_miss: set[str] = set()
+    for v_idx, q_str in enumerate(valid_queries):
+        mkt_str = None if valid_markets is None else valid_markets[v_idx]
+        bkey = baseline_cache_key(q_str, mkt_str)
+        valid_bkeys.append(bkey)
+        if bkey in seen_miss or baseline_kid_cache.get(bkey) is not None:
+            continue
+        u32_row = baseline_u32_by_q.get(bkey)
+        if u32_row is None and mkt_str is not None:
+            u32_row = baseline_u32_by_q.get(q_str)
+        if u32_row is not None:
+            seen_miss.add(bkey)
+            miss_entries.append((bkey, q_str, mkt_str, u32_row))
+
     (
         pol_lens_np,
         pol_edge_s_gpu,
         pol_edge_v_gpu,
         pol_edge_kid_gpu,
-        miss_q_list,
+        miss_keys,
         base_edge_m_np,
         base_edge_kid_np,
         unique_qk_gpu,
@@ -426,15 +474,16 @@ def score_batch_gpu_vectorized(
         mapping_engine=mapping_engine,
         pol_valid_u32=pol_valid_u32,
         valid_queries=valid_queries,
+        valid_markets=valid_markets,
         q_to_uidx=q_to_uidx,
-        baseline_u32_by_q=baseline_u32_by_q,
+        miss_entries=miss_entries,
         group_size=group_size,
         device=device,
     )
 
     pm_sm_gpu, delta_stats = scorer.score_packed_qk_gpu(unique_queries, unique_qk_gpu)
     _populate_missing_baselines(
-        miss_q_list=miss_q_list,
+        miss_q_list=miss_keys,
         base_edge_m_np=base_edge_m_np,
         base_edge_kid_np=base_edge_kid_np,
         pm_sm_gpu=pm_sm_gpu,
@@ -444,10 +493,10 @@ def score_batch_gpu_vectorized(
 
     base_pm_list: list[frozenset[int]] = []
     base_sm_list: list[frozenset[int]] = []
-    for q_str in valid_queries:
-        bset = baseline_kid_cache.get(q_str)
+    for bkey in valid_bkeys:
+        bset = baseline_kid_cache.get(bkey)
         if bset is None:
-            raise KeyError(f"Missing baseline keyword set for query {q_str!r}")
+            raise KeyError(f"Missing baseline keyword set for key {bkey!r}")
         base_pm_list.append(bset.pm)
         base_sm_list.append(bset.sm)
 

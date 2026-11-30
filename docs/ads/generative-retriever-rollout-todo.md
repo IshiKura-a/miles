@@ -225,9 +225,13 @@ R_continuous    = continuous_base + centered_unique
 
 ### Doc ID reward、4 层因果前缀树 Credit Assignment 与耦合 `doc2k` 更新
 
+- **Doc ID `docid2keyword` 市场过滤（`--market-filter`，不传时关闭）**：
+  对齐线上 `docid2keyword` 查表阶段的 Market 过滤行为，传入 `--market-filter` 时按每条 Query 的 `market` 对桶 $d$ 展开词集过滤为 $K_m(d)$（北美 locale 匹配 `in_na == True`，任意包含 `ALL` 或 `<LANG>-ALL` 通配码的 keyword 匹配全部 market，其余精确匹配 `markets` 集合；省略 `--market-filter` 时关闭过滤）：
+  - 当 $|K_m(d)| \ge 1$ 时，水位线 $\bar{g}_{\text{PM}}(q), \bar{g}_{\text{SM}}(q), \bar{u}_1(q)$、组内词频 $c_q(k)$ 与桶大小分母 $\sqrt{|K_m(d)|}$ 均在过滤后的本市场词集上计算；
+  - 当 $|K_m(d)| = 0$（整桶词均被 `market` 过滤清空）时，赋予与 1-词零分死桶等价的负奖励 $R_{\text{docid}}(q, d) = -\big(\bar{g}_{\text{PM}}(q) + \bar{g}_{\text{SM}}(q) + w \cdot \bar{u}_1(q)\big) = -\bar{s}(q)$，避免空桶得 `0.0` 分免死。
 - **Doc ID Reward（纯几何平均分母）**：
-  对同一个 doc ID $d$ 对应的去重 keyword 集合 $K(d)$ 按组内词频折减求和后除以纯几何平均分母 $\sqrt{\max(|K(d)|, 1)}$：
-  `R_docid(q, d) = sum_{k in K(d)} (R_keyword(q, k) / c_q(k)) / sqrt(max(|K(d)|, 1))`。
+  对同一个 doc ID $d$ 对应的去重 keyword 集合 $K_m(d)$（未传 `--market-filter` 时为全集 $K(d)$）按组内词频折减求和后除以纯几何平均分母 $\sqrt{\max(|K_m(d)|, 1)}$：
+  `R_docid(q, d) = sum_{k in K_m(d)} (R_keyword(q, k) / c_q(k)) / sqrt(max(|K_m(d)|, 1))`（若 $|K_m(d)| = 0$ 则为 $-\bar{s}(q)$）。
 - **轨迹优势构造（`--advantage-mode {pos_mean_quota,pos_mean,causal_tree}`，默认 `pos_mean_quota`）**（[rollout_metrics.py](../../examples/experimental/generative_retriever/reward/rollout_metrics.py)）：
   - **`pos_mean_quota`（默认主线，配合默认 `--step-temperatures 1.0`）**：移除跨层前缀光环（4 个 RQ token 共享纯叶子优势），以组内正奖励均值 $\mu_+(q) = \mathbb{E}[R \mid R > 0]$ 为门槛划分真胜者集合 $W(q)$（自然胜者数 $M_+(q) = |W(q)|$），对正优势乘以零超参自适应胜者配额阻尼 $\operatorname{clip}(1 - M_+(q)\,\pi_{\text{old}}(d),\, 0,\, 1)$ 后执行采样内严格零和平衡与单位 RMS 归一化（详见 [generative-retriever-ablation-study.md](./generative-retriever-ablation-study.md) §1.4；无裁剪单变量对照为 `--advantage-mode pos_mean`）。
   - **`causal_tree`（历史前缀树模式）**：在同一 query 的 rollout group 内对 512 个候选 doc ID 的原始 reward 按 4 层 RQ 前缀树自底向上聚合子树 `top-k` 均值（`TREE_CREDIT_TOP_K = (8, 4, 2)`，分别对应 depth 1 / 2 / 3），按层赋予因果后缀算术平均回报（depth 0..2 分别为 `(v0+v1+v2+r)/4`、`(v1+v2+r)/3`、`(v2+r)/2`，第 4 层叶子 token 严格仅使用叶子自身 `r`，配合 `--eps-clip-c 3.0` Dual-Clip PPO 防负优势长尾梯度尖峰）。
@@ -301,10 +305,10 @@ HTTP reward hook 对每个 sample 返回一个 doc ID 的平均 keyword reward�
 
 ```bash
 uv run --env-file .env python -m examples.experimental.generative_retriever.run_grpo \
-  --run-id <run_id>
+  --run-id <run_id> --market-filter
 
 uv run --env-file .env python -m examples.experimental.generative_retriever.run_grpo \
-  --run-id <existing_run_id> --resume
+  --run-id <existing_run_id> --market-filter --resume
 ```
 
 ### 64-sample 单步容量
@@ -438,22 +442,22 @@ source .venv/activate-rocm.sh
 # 不启动服务或 GPU 任务：核对固定输入、1500 万行、训练参数与 W&B 开关。
 uv run --no-sync --env-file .env python -m \
   examples.experimental.generative_retriever.run_grpo_multinode_async \
-  --hosts node-0,node-1 --run-id <run_id> --dry-run
+  --hosts node-0,node-1 --run-id <run_id> --market-filter --dry-run
 
 # 两机 16 卡（n=1）：16000 query/step × 937 step = 14,992,000 条。
 uv run --no-sync --env-file .env python -m \
   examples.experimental.generative_retriever.run_grpo_multinode_async \
-  --hosts node-0,node-1 --run-id <run_id>
+  --hosts node-0,node-1 --run-id <run_id> --market-filter
 
 # 同一配置的断点续跑，--num-rollout 始终表示总步骤数。
 uv run --no-sync --env-file .env python -m \
   examples.experimental.generative_retriever.run_grpo_multinode_async \
-  --hosts node-0,node-1 --run-id <run_id> --resume
+  --hosts node-0,node-1 --run-id <run_id> --market-filter --resume
 
 # 八机 64 卡（n=4）：64000 query/step × 234 step = 14,976,000 条。
 uv run --no-sync --env-file .env python -m \
   examples.experimental.generative_retriever.run_grpo_multinode_async \
-  --hosts node-0,node-1,node-2,node-3,node-4,node-5,node-6,node-7 --run-id <another_run_id>
+  --hosts node-0,node-1,node-2,node-3,node-4,node-5,node-6,node-7 --run-id <another_run_id> --market-filter
 ```
 
 入口只在 Ray 端口（`16380`）未占用时建立本次运行所需的 Ray 集群，不终止别的任务；
@@ -538,9 +542,11 @@ mapping 版本和 relevance 模型路径；policy 同时保存 PM/SM 的 good co
 同时汇报：
 
 - 顶层 `good_count` 统计：total、zero fraction、mean、median、p10、p90、p95、p99、max，
+  `empty_keyword_queries`（`market_filter` 下 64 个 DocID 展开词全被滤空的 query 数），
   以及 `pm_good_density`、`pm_good_rate`、`sm_good_density`、`sm_good_rate`、
   `baseline_keywords_per_query`、`policy_keywords_per_query`；
-- `overall_quality` 与 `unique_gain`（含 `pm`、`sm`、`pm_or_sm` 三种口径）。
+- `overall_quality` 与 `unique_gain`（含 `pm`、`sm`、`pm_or_sm` 三种口径）；
+- `run_eval.py` 与 `good_count_eval.py` 通过 `--market-filter` 开启市场过滤（开启时输出目录与 `eval_cache/baseline_*_mkt_*.jsonl` 自动带 `_mkt` 后缀与未过滤缓存隔离；不传 `--market-filter` 时关闭过滤）。
 
 Mapping 查询按最多 4,096 个不同 ID 分批；baseline 服务缓存 query 生成结果。
 
@@ -566,19 +572,19 @@ Mapping 查询按最多 4,096 个不同 ID 分批；baseline 服务缓存 query 
 ```bash
 # 一键运行单机八卡 10,000-query top-64 离线评测（未指定 --step 时自动读取 latest_checkpointed_iteration.txt）
 uv run --env-file .env python -m examples.experimental.generative_retriever.run_eval \
-  --run-id <run_id> --step <step>
+  --run-id <run_id> --step <step> --market-filter
 
 # 或在已启动本地服务（30488 / 30587 / 30588 / 30689）时单独调用底层评测 CLI：
 EVAL_ROOT="$cosmos_data_path/local/User/zihao/online_rl/gr_offline_syn/<run_id>/eval/<eval_id>"
 
 uv run python -m examples.experimental.generative_retriever.eval.good_count_eval \
-  --mode baseline --docids-per-query 64 --batch-size 1024 \
+  --mode baseline --docids-per-query 64 --batch-size 1024 --market-filter \
   --manifest "$EVAL_ROOT/queries.jsonl" --output "$EVAL_ROOT/baseline.jsonl" \
   --generate-url http://127.0.0.1:30587/generate \
   --score-url http://127.0.0.1:30689/score
 
 uv run python -m examples.experimental.generative_retriever.eval.good_count_eval \
-  --mode policy --docids-per-query 64 --batch-size 1024 --score-head pm \
+  --mode policy --docids-per-query 64 --batch-size 1024 --score-head pm --market-filter \
   --manifest "$EVAL_ROOT/queries.jsonl" \
   --baseline-results "$EVAL_ROOT/baseline.jsonl" \
   --output "$EVAL_ROOT/policy.jsonl" \

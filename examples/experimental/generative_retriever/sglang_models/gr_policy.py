@@ -29,7 +29,10 @@ from examples.experimental.generative_retriever.reward.gpu_batch_scorer import (
     score_batch_gpu_vectorized,
 )
 from examples.experimental.generative_retriever.reward.in_process_protocol import (
+    RolloutMarketReader,
+    baseline_cache_key,
     expected_in_process_embedding_width,
+    extract_query_from_decoded_prompt,
     pack_docids_u32_from_tokens,
     pack_in_process_embedding,
     resolve_physical_gpu_id,
@@ -54,8 +57,6 @@ from sglang.srt.models.qwen3_classification import Qwen3ForPooledOutput
 from sglang.srt.utils import add_prefix
 
 logger = logging.getLogger(__name__)
-_PROMPT_PREFIX = 'Given the user Query: "'
-_PROMPT_SUFFIX = '", summarize it in one token:'
 
 
 class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
@@ -114,6 +115,7 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
             self._mapping_engine = None
         self._pair_scorer = None
         self._baseline_kid_cache: LRUCache[str, BaselineKidSets] = LRUCache(32_768)
+        self._market_reader = RolloutMarketReader()
         self._baseline_initialized = False
         self._has_uncommitted_rollout = False
         self._doc2k_sync_step = 0
@@ -221,22 +223,24 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
             return None
         seqs = input_ids.detach().cpu().split(lengths)
         decoded_batch = tokenizer.batch_decode([seq.tolist() for seq in seqs], skip_special_tokens=False)
-        queries: list[str | None] = []
-        has_valid = False
-        for decoded in decoded_batch:
-            start = decoded.find(_PROMPT_PREFIX)
-            if start < 0:
-                queries.append(None)
+        queries = [extract_query_from_decoded_prompt(decoded) for decoded in decoded_batch]
+        return queries if any(q is not None for q in queries) else None
+
+    def _resolve_batch_markets(self, queries: list[str | None], device: torch.device) -> list[str | None] | None:
+        if not self.runtime_cfg.market_filter:
+            return None
+        gpu_id = resolve_physical_gpu_id(device)
+        mkt_map = self._market_reader.load(gpu_id)
+        markets: list[str | None] = []
+        for q in queries:
+            if q is None:
+                markets.append(None)
                 continue
-            content_start = start + len(_PROMPT_PREFIX)
-            end = decoded.rfind(_PROMPT_SUFFIX)
-            if end < content_start:
-                queries.append(None)
-                continue
-            q_str = decoded[content_start:end]
-            queries.append(q_str if q_str.strip() else " ")
-            has_valid = True
-        return queries if has_valid else None
+            mkt = mkt_map.get(q)
+            if not mkt:
+                raise KeyError(f"Missing market in rollout sideband for GPU {gpu_id} query {q!r}")
+            markets.append(mkt)
+        return markets
 
     @staticmethod
     def _split_hidden_states(
@@ -270,6 +274,7 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
     def _score_batch_in_process(
         self,
         queries: list[str | None],
+        markets: list[str | None] | None,
         token_ids: torch.Tensor,
         token_logprobs: torch.Tensor,
         baseline_hidden_states: torch.Tensor | None,
@@ -287,13 +292,17 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
             )
 
         missing_base_indices: list[int] = []
-        seen_missing_q: set[str] = set()
+        missing_base_keys: list[str] = []
+        seen_missing_keys: set[str] = set()
         for idx in valid_rows:
             q = queries[idx]
             assert q is not None
-            if self._baseline_kid_cache.get(q) is None and q not in seen_missing_q:
-                seen_missing_q.add(q)
+            mkt = None if markets is None else markets[idx]
+            bkey = baseline_cache_key(q, mkt)
+            if self._baseline_kid_cache.get(bkey) is None and bkey not in seen_missing_keys:
+                seen_missing_keys.add(bkey)
                 missing_base_indices.append(idx)
+                missing_base_keys.append(bkey)
         base_hits = len(valid_rows) - len(missing_base_indices)
         base_misses = len(missing_base_indices)
 
@@ -316,16 +325,15 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
             )
             base_u32_mat = pack_docids_u32_from_tokens(baseline_ids.detach().cpu().numpy())
             del baseline_ids
-            for pos, orig_idx in enumerate(missing_base_indices):
-                q_key = queries[orig_idx]
-                assert q_key is not None
-                base_u32_by_q[q_key] = base_u32_mat[pos]
+            for pos, bkey in enumerate(missing_base_keys):
+                base_u32_by_q[bkey] = base_u32_mat[pos]
 
         base_mat, unit_ub_mat, metrics_mat, vote_delta = score_batch_gpu_vectorized(
             scorer=self._pair_scorer,
             mapping_engine=self._mapping_engine,
             baseline_kid_cache=self._baseline_kid_cache,
             queries=queries,
+            markets=markets,
             pol_u32=pol_u32,
             token_logprobs=token_logprobs,
             baseline_u32_by_q=base_u32_by_q,
@@ -357,6 +365,7 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
         *,
         baseline_hidden_states: torch.Tensor | None = None,
         queries: list[str | None] | None = None,
+        markets: list[str | None] | None = None,
     ) -> EmbeddingPoolerOutput:
         is_beam_sample = self.decoding_mode == "beam_sample"
         if self.decoding_mode in {"beam", "beam_sample"}:
@@ -386,6 +395,7 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
         if queries is not None and self.num_return_sequences == self.num_beams:
             packed = self._score_batch_in_process(
                 queries,
+                markets,
                 token_ids,
                 token_logprobs,
                 baseline_hidden_states,
@@ -442,6 +452,7 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
         if hidden_states.shape[0] == 0:
             return self._dp_compatible_output(hidden_states.new_empty((0, packed_width)))
         queries: list[str | None] | None = None
+        markets: list[str | None] | None = None
         need_baseline_hs = not use_in_process_reward
         if use_in_process_reward:
             self._ensure_in_process_reward_engine(hidden_states.device)
@@ -450,7 +461,15 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
                 return self._dp_compatible_output(
                     hidden_states.new_zeros((forward_batch.batch_size, packed_width), dtype=torch.float32)
                 )
-            need_baseline_hs = any(q is not None and self._baseline_kid_cache.get(q) is None for q in queries)
+            markets = self._resolve_batch_markets(queries, hidden_states.device)
+            need_baseline_hs = any(
+                q is not None
+                and self._baseline_kid_cache.get(
+                    baseline_cache_key(q, None if markets is None else markets[idx])
+                )
+                is None
+                for idx, q in enumerate(queries)
+            )
         baseline_hs_padded: torch.Tensor | None = None
         if need_baseline_hs:
             base_hs_raw = self.baseline_model(input_ids, positions, forward_batch, input_embeds)
@@ -461,6 +480,7 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
             attention_mask,
             baseline_hidden_states=baseline_hs_padded,
             queries=queries,
+            markets=markets,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:

@@ -115,6 +115,7 @@ def _write_prompt(output_file: TextIO, value: dict[str, Any]) -> None:
                 "metadata": {
                     "source": value.get("task"),
                     "qid": value.get("qid"),
+                    "market": value.get("market"),
                 },
             },
             ensure_ascii=False,

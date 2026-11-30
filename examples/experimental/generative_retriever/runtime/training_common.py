@@ -102,6 +102,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     local_rollout_batch_size: int = 125
     tree_query_chunk_size: int = 128
     hbm_kw_memory_fraction: float = DEFAULT_HBM_KW_MEMORY_FRACTION
+    market_filter: bool = False
     lr: float = 2e-6
     save_interval: int = 5
     resume: bool = False
@@ -120,6 +121,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
             local_rollout_batch_size=self.local_rollout_batch_size,
             tree_query_chunk_size=self.tree_query_chunk_size,
             hbm_kw_memory_fraction=self.hbm_kw_memory_fraction,
+            market_filter=self.market_filter,
         )
 
 
@@ -169,21 +171,29 @@ def count_records(path: Path) -> int:
     return count
 
 
-def prepare_prompt_data(source: Path, jsonl_alias: Path) -> PromptData:
+def detect_prompt_keys(source: Path) -> tuple[str, str | None, str | None]:
     with source.open(encoding="utf-8") as stream:
         first = json.loads(stream.readline())
     if isinstance(first, dict) and isinstance(first.get("prompt"), str):
         if source.suffix != ".jsonl":
             raise ValueError(f"Prompt dataset with prompt fields must use a .jsonl suffix: {source}")
-        return PromptData(
-            path=source,
-            input_key="prompt",
-            label_key="label",
-            metadata_key="metadata",
-            sample_count=count_records(source),
-        )
+        return "prompt", "label", "metadata"
     if not isinstance(first, dict) or not isinstance(first.get("query"), str):
         raise ValueError(f"Prompt data must contain either prompt or query fields: {source}")
+    label_key = "market" if isinstance(first.get("market"), str) else None
+    return "query", label_key, None
+
+
+def prepare_prompt_data(source: Path, jsonl_alias: Path) -> PromptData:
+    input_key, label_key, metadata_key = detect_prompt_keys(source)
+    if input_key == "prompt":
+        return PromptData(
+            path=source,
+            input_key=input_key,
+            label_key=label_key,
+            metadata_key=metadata_key,
+            sample_count=count_records(source),
+        )
     jsonl_alias.parent.mkdir(parents=True, exist_ok=True)
     if jsonl_alias.is_symlink():
         if symlink_target(jsonl_alias) != source:
@@ -194,9 +204,9 @@ def prepare_prompt_data(source: Path, jsonl_alias: Path) -> PromptData:
         jsonl_alias.symlink_to(source)
     return PromptData(
         path=jsonl_alias,
-        input_key="query",
-        label_key=None,
-        metadata_key=None,
+        input_key=input_key,
+        label_key=label_key,
+        metadata_key=metadata_key,
         sample_count=count_records(source),
     )
 

@@ -11,10 +11,13 @@ from typing import Any
 import aiohttp
 import numpy as np
 
+from examples.experimental.generative_retriever.index.data_source import extract_sample_market
 from examples.experimental.generative_retriever.reward.in_process_protocol import (
     IN_PROCESS_METRIC_KEYS,
     expected_in_process_embedding_width,
+    extract_query_from_decoded_prompt,
     unpack_in_process_embedding,
+    write_rollout_market_sideband,
 )
 from examples.experimental.generative_retriever.reward.relevance_reward import (
     DEFAULT_REWARD_BATCH_SIZE,
@@ -144,6 +147,7 @@ def resolve_engine_url(args: Any) -> str:
 
 _AIOHTTP_SESSIONS: dict[asyncio.AbstractEventLoop, aiohttp.ClientSession] = {}
 _WORKER_URLS_BY_ROUTER: dict[str, list[str]] = {}
+_WORKER_GPU_ID_BY_URL: dict[str, int] = {}
 _WORKER_URL_LOCKS: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
 _RR_COUNTER: int = 0
 
@@ -187,12 +191,38 @@ async def _resolve_target_url(router_url: str, session: aiohttp.ClientSession) -
     return target
 
 
-async def request_embedding(args: Any, router_url: str, prompt_ids: list[int]) -> dict[str, Any]:
+async def _resolve_worker_gpu_id(target_base: str, session: aiohttp.ClientSession) -> int:
+    cached = _WORKER_GPU_ID_BY_URL.get(target_base)
+    if cached is not None:
+        return cached
+    async with session.get(f"{target_base}/server_info") as resp:
+        resp.raise_for_status()
+        info = await resp.json()
+    if not isinstance(info, dict) or "base_gpu_id" not in info:
+        raise RuntimeError(f"SGLang /server_info missing base_gpu_id at {target_base}")
+    gpu_id = int(info["base_gpu_id"])
+    _WORKER_GPU_ID_BY_URL[target_base] = gpu_id
+    return gpu_id
+
+
+async def request_embedding(
+    args: Any,
+    router_url: str,
+    prompt_ids: list[int],
+    *,
+    query_key: str | None = None,
+    market: str | None = None,
+) -> dict[str, Any]:
     session = _get_aiohttp_session()
     attempt = 1
     while True:
         target_base = await _resolve_target_url(router_url, session)
         try:
+            if market is not None:
+                if query_key is None:
+                    raise ValueError("query_key is required when market is provided")
+                gpu_id = await _resolve_worker_gpu_id(target_base, session)
+                write_rollout_market_sideband(gpu_id, {query_key: market}, merge=True)
             async with session.post(
                 f"{target_base}/v1/embeddings",
                 json={
@@ -307,14 +337,29 @@ async def generate_group_samples(
     query = validate_pending_sample(first, evaluation=evaluation)
 
     prompt_ids = encode_training_prompt(state, query)
-    output = await request_embedding(args, resolve_engine_url(args), prompt_ids)
+    gr_cfg = getattr(state, "_gr_config", None)
+    if gr_cfg is None:
+        gr_cfg = GRConfig.from_env()
+        state._gr_config = gr_cfg
+    sample_mkt: str | None = None
+    query_key: str | None = None
+    if not evaluation and gr_cfg.market_filter:
+        sample_mkt = extract_sample_market(first)
+        if sample_mkt is None:
+            raise ValueError("GR market_filter=True requires non-empty 'market' on every training sample")
+        query_key = extract_query_from_decoded_prompt(
+            state.tokenizer.decode(prompt_ids, skip_special_tokens=False)
+        )
+    output = await request_embedding(
+        args,
+        resolve_engine_url(args),
+        prompt_ids,
+        query_key=query_key,
+        market=sample_mkt,
+    )
     raw_np = output.get("embedding_np")
     expected_in_process = expected_in_process_embedding_width(group_size)
     if not evaluation and raw_np is not None and raw_np.size == expected_in_process:
-        gr_cfg = getattr(state, "_gr_config", None)
-        if gr_cfg is None:
-            gr_cfg = GRConfig.from_env()
-            state._gr_config = gr_cfg
         rollout_id = int(first.group_index or 0) // max(1, int(args.rollout_batch_size))
         unique_weight = gr_cfg.resolve_unique_weight(rollout_id, int(args.num_rollout or 1))
         tok_i32, lp_f32, u32_arr, raw_f64, metrics_f64 = unpack_in_process_embedding(

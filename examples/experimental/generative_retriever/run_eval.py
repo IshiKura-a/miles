@@ -6,7 +6,7 @@ runs the resumable 10,000-query top-64 evaluation, and writes summary.json.
 
 Example:
     uv run --env-file .env python -m examples.experimental.generative_retriever.run_eval \
-        --run-id 261027-bs64-v2 --step 1560
+        --run-id 261027-bs64-v2 --step 1560 --market-filter
 """
 
 from __future__ import annotations
@@ -83,6 +83,7 @@ class EvalConfig:
     docids_per_query: int = DEFAULT_EVAL_GROUP_SIZE
     policy_mapping_mode: Literal["checkpoint", "initial"] = "checkpoint"
     score_head: Literal["sm", "pm"] = "pm"
+    market_filter: bool = False
     mapping_port: int = _MAPPING_PORT
     generator_port: int = _GENERATOR_PORT
     scorer_port: int = _SCORER_PORT
@@ -140,6 +141,7 @@ def _prepare_eval_directory(
     step: int,
     initial_mapping_version: str,
     docids_per_query: int,
+    market_filter: bool,
 ) -> tuple[Path, Path, bool]:
     manifest = stage_eval_inputs(
         eval_root,
@@ -151,6 +153,7 @@ def _prepare_eval_directory(
         manifest,
         docids_per_query=docids_per_query,
         mapping_version=initial_mapping_version,
+        market_filter=market_filter,
     )
     policy_pt = eval_root / f"policy-head-step{step}.pt"
     if not policy_pt.is_file() or policy_pt.stat().st_size == 0:
@@ -250,7 +253,12 @@ def run_evaluation(config: EvalConfig) -> dict[str, Any] | None:
     dcp_model_dir = run_dir / "checkpoints" / f"iter_{step_pad}" / "model"
     base_eval_root = _expand_path(config.base_eval_root, "base_eval_root", expect_dir=True)
     base_manifest = load_eval_manifest(base_eval_root)
-    default_dir_name = eval_dir_name(base_manifest, docids_per_query=config.docids_per_query, step=step)
+    default_dir_name = eval_dir_name(
+        base_manifest,
+        docids_per_query=config.docids_per_query,
+        step=step,
+        market_filter=config.market_filter,
+    )
     if config.policy_mapping_mode == "initial":
         default_dir_name = f"{default_dir_name}_policy_only"
     eval_root = (
@@ -281,6 +289,7 @@ def run_evaluation(config: EvalConfig) -> dict[str, Any] | None:
         step=step,
         initial_mapping_version=id_mapping.name,
         docids_per_query=config.docids_per_query,
+        market_filter=config.market_filter,
     )
 
     pkg = "examples.experimental.generative_retriever.services."
@@ -364,6 +373,7 @@ def run_evaluation(config: EvalConfig) -> dict[str, Any] | None:
                     batch_size=config.batch_size,
                     docids_per_query=config.docids_per_query,
                     score_head=config.score_head,
+                    market_filter=config.market_filter,
                 )
                 publish_baseline_cache(target_baseline, cached_baseline_path)
             finally:
@@ -402,6 +412,7 @@ def run_evaluation(config: EvalConfig) -> dict[str, Any] | None:
             batch_size=config.batch_size,
             docids_per_query=config.docids_per_query,
             score_head=config.score_head,
+            market_filter=config.market_filter,
         )
     finally:
         _stop_services(services)
@@ -431,6 +442,7 @@ def main() -> None:
         default=defaults.policy_mapping_mode,
     )
     parser.add_argument("--score-head", choices=("sm", "pm"), default=defaults.score_head)
+    parser.add_argument("--market-filter", action="store_true")
     parser.add_argument("--mapping-port", type=int, default=defaults.mapping_port)
     parser.add_argument("--generator-port", type=int, default=defaults.generator_port)
     parser.add_argument("--scorer-port", type=int, default=defaults.scorer_port)
@@ -454,6 +466,7 @@ def main() -> None:
             docids_per_query=args.docids_per_query,
             policy_mapping_mode=args.policy_mapping_mode,
             score_head=args.score_head,
+            market_filter=args.market_filter,
             mapping_port=args.mapping_port,
             generator_port=args.generator_port,
             scorer_port=args.scorer_port,
