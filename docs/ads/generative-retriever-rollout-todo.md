@@ -548,6 +548,14 @@ mapping 版本和 relevance 模型路径；policy 同时保存 PM/SM 的 good co
 - `overall_quality` 与 `unique_gain`（含 `pm`、`sm`、`pm_or_sm` 三种口径）；
 - `run_eval.py` 与 `good_count_eval.py` 通过 `--market-filter` 开启市场过滤（开启时输出目录与 `eval_cache/baseline_*_mkt_*.jsonl` 自动带 `_mkt` 后缀与未过滤缓存隔离；不传 `--market-filter` 时关闭过滤）。
 
+#### PM / SM 业务口径与评测解读共识
+
+- **线上收益主驱动为 PM**：经验上线上 Flight 的核心收益主要来自 **PM**（Phrase Match，`score[1] >= 0.58`），**SM**（Smart Match，`score[2] >= 0.82`）单独很难转化为线上 gain；离线评测与 DSAT 归因应以 **PM** 为主口径，不单独因 SM 回落而反向压制 PM。
+- **GCQC PM / SM 的方向不对称性**：
+  - **PM（Phrase Match）** 语义为“Query 蕴含 Keyword”，因此天然允许并偏爱比 Query 更泛的上位词（`kw ⊊ q`，如 `bellefontaine movie theater -> movie theater`、`red crock pot ... -> all kitchen products`），但会严格拒杀比 Query 更具体/带额外修饰或竞品的词（`q ⊊ kw`）；
+  - **SM（Smart Match）** 反而放行下位具体词、渠道词与竞品替代词（如 `all kind of cereal -> kelloggs cereal cheerios`、`suresmile -> invisalign`），但因 `0.82` 阈值对过度丢实体/丢地域的上位大词给低分。
+- **泛化词（`PM↑ / SM↓`）不自动视为 bad pattern / DSAT**：这类更泛化的 PM 合格词虽从点击（CTR）角度较难，但往往具备更深的广告主竞价覆盖、可能对 **CPC** 与竞价充分度有正向帮助（在 800 条线上 AQP 成对数据中，剔除 market-filter 失血与 L3 坍缩后，`PM Good Rate >= +5pt & SM Good Rate <= -10pt` 切片的线上 `Kw 228.1 -> 328.9`、`Listing 300.9 -> 364.7`、`Campaign 160.6 -> 188.6`、`IG1 0.733 -> 0.746` 均为正向）。后续 DSAT 挖掘应聚焦于真正的业务受损模式（跨市场过滤失血、`MKT PM` 暴跌/归零、GCQC OOD 盲区垃圾桶如 `L1=226`、以及双头语义跑偏），而非将 `PM↑ / SM↓` 直接归类为 bad pattern。
+
 Mapping 查询按最多 4,096 个不同 ID 分批；baseline 服务缓存 query 生成结果。
 
 - [model_loading.py](../../examples/experimental/generative_retriever/model/model_loading.py)
