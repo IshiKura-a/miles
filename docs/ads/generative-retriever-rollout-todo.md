@@ -551,6 +551,7 @@ mapping 版本和 relevance 模型路径；policy 同时保存 PM/SM 的 good co
 #### PM / SM 业务口径与评测解读共识
 
 - **线上收益主驱动为 PM**：经验上线上 Flight 的核心收益主要来自 **PM**（Phrase Match，`score[1] >= 0.58`），**SM**（Smart Match，`score[2] >= 0.82`）单独很难转化为线上 gain；离线评测与 DSAT 归因应以 **PM** 为主口径，不单独因 SM 回落而反向压制 PM。
+- **线上选型优先级（RPM 优先 + NA 高权重）**：选型决策优先保证 **RPM**，再看 DSAT（RPM 偏低时 DSAT 控制无意义）；**NA** 虽仅占总流量约 `30%`，但经验上贡献约 **`60%` 的 RPM**，因此在权衡 NA 纯度/收益与 INTL 覆盖时需充分考虑 NA 的高商业权重。
 - **GCQC PM / SM 的方向不对称性**：
   - **PM（Phrase Match）** 语义为“Query 蕴含 Keyword”，因此天然允许并偏爱比 Query 更泛的上位词（`kw ⊊ q`，如 `bellefontaine movie theater -> movie theater`、`red crock pot ... -> all kitchen products`），但会严格拒杀比 Query 更具体/带额外修饰或竞品的词（`q ⊊ kw`）；
   - **SM（Smart Match）** 反而放行下位具体词、渠道词与竞品替代词（如 `all kind of cereal -> kelloggs cereal cheerios`、`suresmile -> invisalign`），但因 `0.82` 阈值对过度丢实体/丢地域的上位大词给低分。
