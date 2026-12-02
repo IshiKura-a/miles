@@ -410,8 +410,8 @@ def score_batch_gpu_vectorized(
     base_hits: int,
     base_misses: int,
     gr_config: GRConfig,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, Doc2kVoteDelta]:
-    """Score a batch of generated docID groups on GPU and return linear reward components + doc2k delta."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Doc2kVoteDelta]:
+    """Score a batch of generated docID groups on GPU and return linear reward components + empty mask + doc2k delta."""
     started = time.perf_counter()
     device = scorer.device
     batch_size, group_size = pol_u32.shape
@@ -436,6 +436,7 @@ def score_batch_gpu_vectorized(
         return (
             zeros_2d,
             zeros_2d.copy(),
+            np.zeros((batch_size, group_size), dtype=np.bool_),
             np.zeros((batch_size, _TOTAL_METRIC_COLS), dtype=np.float32),
             Doc2kVoteDelta(),
         )
@@ -546,9 +547,11 @@ def score_batch_gpu_vectorized(
 
     base_mat = np.zeros((batch_size, group_size), dtype=np.float32)
     unit_ub_mat = np.zeros((batch_size, group_size), dtype=np.float32)
+    empty_mat = np.zeros((batch_size, group_size), dtype=np.bool_)
     metrics_mat = np.zeros((batch_size, _TOTAL_METRIC_COLS), dtype=np.float32)
     base_mat[valid_rows] = base_valid_np
     unit_ub_mat[valid_rows] = unit_ub_valid_np
+    empty_mat[valid_rows] = (pol_lens_np == 0).reshape(n_valid, group_size)
     metrics_mat[valid_rows, :26] = group_acc_np
 
     elapsed = time.perf_counter() - started
@@ -573,4 +576,4 @@ def score_batch_gpu_vectorized(
         dtype=np.float32,
     )
     metrics_mat[valid_rows, 26:] = tail[None, :]
-    return base_mat, unit_ub_mat, metrics_mat, vote_delta
+    return base_mat, unit_ub_mat, empty_mat, metrics_mat, vote_delta

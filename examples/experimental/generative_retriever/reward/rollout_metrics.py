@@ -120,16 +120,101 @@ def normalize_group_advantages_tensor(
     return centered
 
 
+def _compute_decoupled_market_advantages(
+    rw: torch.Tensor,
+    empty_mask: torch.Tensor,
+    token_logprobs_3d: torch.Tensor | None,
+    *,
+    adaptive_quota: bool,
+) -> torch.Tensor:
+    """Compute zero-sum decoupled quality + feasibility advantages when market-filtered empty buckets exist."""
+    group_size = float(rw.shape[1])
+    ne = ~empty_mask
+    n_ne = ne.sum(dim=1, keepdim=True).to(torch.float32)
+    n_em = group_size - n_ne
+
+    # 1. Quality component strictly inside non-empty buckets S_ne (zero-sum on S_ne, unit RMS on S_ne).
+    ne_mean = torch.where(ne, rw, 0.0).sum(dim=1, keepdim=True) / n_ne.clamp_min(1.0)
+    ne_var = torch.where(ne, (rw - ne_mean).square(), 0.0).sum(dim=1, keepdim=True) / (n_ne - 1.0).clamp_min(1.0)
+    std_ne = ne_var.sqrt()
+    has_ne_var = (n_ne > 1.0) & (std_ne > 1.0e-12)
+
+    pos_ne = ne & (rw > 0.0)
+    pos_ne_cnt = pos_ne.sum(dim=1, keepdim=True).to(torch.float32)
+    pos_mean_ne = torch.where(pos_ne, rw, 0.0).sum(dim=1, keepdim=True) / pos_ne_cnt.clamp_min(1.0)
+    has_strict_above = (ne & (rw > (pos_mean_ne + 1.0e-12))).any(dim=1, keepdim=True)
+    thresh = torch.where(has_strict_above, pos_mean_ne, ne_mean)
+    adv_ne = torch.where(ne & has_ne_var, (rw - thresh) / (std_ne + 1.0e-6), 0.0)
+
+    above = ne & (adv_ne > 0.0)
+    ne_loser = ne & (~above)
+    seq_probs: torch.Tensor | None = None
+    if adaptive_quota:
+        if token_logprobs_3d is None:
+            raise ValueError("token_logprobs_3d is required when adaptive_quota=True")
+        m_win = above.sum(dim=1, keepdim=True).to(torch.float32).clamp_min(1.0)
+        # Restore true winner capacity when empty buckets occupy part of the G-sample rollout.
+        m_eff = (m_win * (group_size / n_ne.clamp_min(1.0))).clamp(max=group_size)
+        seq_probs = token_logprobs_3d.to(torch.float32).sum(dim=-1).clamp(max=0.0).exp()
+        headroom = (1.0 - m_eff * seq_probs).clamp(min=0.0, max=1.0)
+        pos_part = torch.where(above, adv_ne * headroom, 0.0)
+    else:
+        pos_part = torch.where(above, adv_ne, 0.0)
+
+    pos_sum = pos_part.sum(dim=1, keepdim=True)
+    neg_sum = torch.where(ne_loser, -adv_ne, 0.0).sum(dim=1, keepdim=True)
+    qual_active = has_ne_var & (pos_sum > 1.0e-6) & (neg_sum > 1.0e-6)
+    bal_ne = torch.where(above, pos_part, torch.where(ne_loser, adv_ne * (pos_sum / neg_sum.clamp_min(1.0e-6)), 0.0))
+    rms_ne = (bal_ne.square().sum(dim=1, keepdim=True) / n_ne.clamp_min(1.0)).sqrt().clamp_min(1.0e-6)
+    a_qual = torch.where(qual_active, bal_ne / rms_ne, 0.0)
+
+    # 2. Feasibility component: transfer mass strictly from S_empty -> P_ne (R > 0 in S_ne).
+    feas_active = (n_em > 0.0) & has_ne_var & (pos_ne_cnt > 0.0)
+    rw_pos = rw.clamp_min(1.0e-6)
+    if adaptive_quota and seq_probs is not None:
+        m_pos_eff = (pos_ne_cnt.clamp_min(1.0) * (group_size / n_ne.clamp_min(1.0))).clamp(max=group_size)
+        pos_headroom = (1.0 - m_pos_eff * seq_probs).clamp(min=0.0, max=1.0)
+        w_pos_damped = torch.where(pos_ne, rw_pos * pos_headroom, 0.0)
+        w_pos_raw = torch.where(pos_ne, rw_pos, 0.0)
+        w_pos = torch.where(w_pos_damped.sum(dim=1, keepdim=True) > 1.0e-9, w_pos_damped, w_pos_raw)
+    else:
+        w_pos = torch.where(pos_ne, rw_pos, 0.0)
+    w_pos = w_pos / w_pos.sum(dim=1, keepdim=True).clamp_min(1.0e-9)
+
+    feas_raw = torch.where(pos_ne, w_pos, torch.where(empty_mask, -1.0 / n_em.clamp_min(1.0), 0.0))
+    rms_feas = feas_raw.square().mean(dim=1, keepdim=True).sqrt().clamp_min(1.0e-6)
+    a_feas = torch.where(feas_active, feas_raw / rms_feas, 0.0)
+
+    # 3. Combine with natural empty-fraction weighting and normalize to unit group RMS (strictly zero-sum).
+    comb = a_qual + (n_em / group_size).sqrt() * a_feas
+    rms_tot = comb.square().mean(dim=1, keepdim=True).sqrt().clamp_min(1.0e-6)
+    any_active = qual_active | feas_active
+    return torch.where(any_active, comb / rms_tot, 0.0)
+
+
 def compute_pos_mean_advantages(
     raw_rewards_2d: torch.Tensor,
     token_logprobs_3d: torch.Tensor | None = None,
     *,
     adaptive_quota: bool = False,
+    empty_mask_2d: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute beam-agnostic positive-mean zero-sum unit-RMS trajectory advantages ``[B, G, C]``."""
     rw = raw_rewards_2d.to(torch.float32)
     if rw.shape[1] <= 1:
         return torch.zeros((*rw.shape, RQ_CODE_NUM), dtype=torch.float32, device=rw.device)
+    if empty_mask_2d is not None:
+        empty_mask = empty_mask_2d.to(device=rw.device, dtype=torch.bool)
+        if empty_mask.shape != rw.shape:
+            raise ValueError(f"empty_mask_2d shape {tuple(empty_mask.shape)} != raw_rewards_2d shape {tuple(rw.shape)}")
+        if bool(empty_mask.any().item()):
+            out_1d = _compute_decoupled_market_advantages(
+                rw,
+                empty_mask,
+                token_logprobs_3d,
+                adaptive_quota=adaptive_quota,
+            )
+            return out_1d.unsqueeze(-1).expand(-1, -1, RQ_CODE_NUM).contiguous()
     std = rw.std(dim=1, keepdim=True)
     has_var = std > 1.0e-12
     grp_mean = rw.mean(dim=1, keepdim=True)
@@ -168,19 +253,22 @@ def build_rollout_advantages_3d(
     advantage_mode: AdvantageMode,
     rewards_norm: bool,
     grpo_std_norm: bool,
+    empty_mask_2d: np.ndarray | None = None,
 ) -> tuple[torch.Tensor, np.ndarray]:
     """Compute ``(advantages_3d, summary_credit_2d)`` for one rollout shard."""
+    empty_t = None if empty_mask_2d is None else torch.from_numpy(empty_mask_2d)
     if advantage_mode == "pos_mean_quota":
         return (
             compute_pos_mean_advantages(
                 torch.from_numpy(raw_f64),
                 torch.from_numpy(lp_f32),
                 adaptive_quota=True,
+                empty_mask_2d=empty_t,
             ),
             raw_f64,
         )
     if advantage_mode == "pos_mean":
-        return compute_pos_mean_advantages(torch.from_numpy(raw_f64)), raw_f64
+        return compute_pos_mean_advantages(torch.from_numpy(raw_f64), empty_mask_2d=empty_t), raw_f64
     if advantage_mode == "causal_tree":
         causal_3d = compute_causal_tree_credit_3d(u32_mat, raw_f64)
         cred_f64 = causal_3d[:, :, 0].astype(np.float64)
@@ -332,6 +420,15 @@ def convert_gr_samples_to_train_data(args: Any, samples: list[Any]) -> dict[str,
             lp_np = np.asarray([s.rollout_log_probs for s in samples], dtype=np.float32).reshape(-1, g_size, RQ_CODE_NUM)
             raw_2d = np.asarray(raw_rewards, dtype=np.float64).reshape(-1, g_size)
             u32_dummy = np.zeros_like(raw_2d, dtype=np.uint32)
+            empty_rows = [
+                samples[idx].metadata.get("generative_retriever", {}).get("group_empty_mask")
+                for idx in range(0, n, g_size)
+            ]
+            empty_2d = (
+                np.stack([np.asarray(row, dtype=np.bool_) for row in empty_rows], axis=0)
+                if all(row is not None for row in empty_rows)
+                else None
+            )
             norm_3d, _ = build_rollout_advantages_3d(
                 u32_dummy,
                 raw_2d,
@@ -339,6 +436,7 @@ def convert_gr_samples_to_train_data(args: Any, samples: list[Any]) -> dict[str,
                 advantage_mode=mode,
                 rewards_norm=bool(args.rewards_normalization),
                 grpo_std_norm=grpo_std,
+                empty_mask_2d=empty_2d,
             )
         elif mode == "causal_tree":
             r_3d = torch.from_numpy(causal_2d).view(-1, g_size, RQ_CODE_NUM)

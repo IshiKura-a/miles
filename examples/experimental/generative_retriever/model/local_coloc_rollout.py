@@ -118,7 +118,7 @@ def build_local_gpu_shard(
     """Convert raw SGLang embeddings for one local GPU into a zero-copy compact DP shard + summary."""
     num_q = len(prompt_ids_list)
     n_samples = num_q * group_size
-    tok_i32, lp_f32, u32_mat, raw_f64, metrics_2d = unpack_in_process_embedding(
+    tok_i32, lp_f32, u32_mat, raw_f64, empty_mask, metrics_2d = unpack_in_process_embedding(
         out_mat,
         group_size,
         unique_weight,
@@ -135,6 +135,7 @@ def build_local_gpu_shard(
         advantage_mode=advantage_mode,
         rewards_norm=rewards_norm,
         grpo_std_norm=grpo_std_norm,
+        empty_mask_2d=empty_mask,
     )
     rewards_tensor = norm_3d.reshape(n_samples, RQ_CODE_NUM).contiguous()
 
@@ -174,6 +175,7 @@ def build_local_gpu_shard(
         "adv_abs_sum": float(np.sum(abs_1d)),
         "adv_abs_max": float(np.max(abs_1d)) if abs_1d.size > 0 else 0.0,
         "distinct_sum": distinct_sum,
+        "empty_bucket_sum": float(np.sum(empty_mask)),
         "top16_mass_sum": top16_mass_sum,
         "samp_mass_sum": samp_mass_sum,
         "raw_sum": float(np.sum(raw_f64)),
@@ -231,6 +233,9 @@ def aggregate_cluster_rollout_metrics(
 
     extra["rollout/generative_retriever/distinct_docid_ratio"] = sum(
         float(s["distinct_sum"]) for s in summaries
+    ) / float(total_q * group_size)
+    extra["rollout/generative_retriever/empty_bucket_rate"] = sum(
+        float(s["empty_bucket_sum"]) for s in summaries
     ) / float(total_q * group_size)
     extra["rollout/generative_retriever/top16_prob_mass"] = sum(
         float(s["top16_mass_sum"]) for s in summaries

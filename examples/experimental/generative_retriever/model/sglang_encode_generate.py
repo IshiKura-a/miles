@@ -362,7 +362,7 @@ async def generate_group_samples(
     if not evaluation and raw_np is not None and raw_np.size == expected_in_process:
         rollout_id = int(first.group_index or 0) // max(1, int(args.rollout_batch_size))
         unique_weight = gr_cfg.resolve_unique_weight(rollout_id, int(args.num_rollout or 1))
-        tok_i32, lp_f32, u32_arr, raw_f64, metrics_f64 = unpack_in_process_embedding(
+        tok_i32, lp_f32, u32_arr, raw_f64, empty_mask, metrics_f64 = unpack_in_process_embedding(
             raw_np,
             group_size,
             unique_weight,
@@ -388,6 +388,7 @@ async def generate_group_samples(
         meta0 = first.metadata.setdefault("generative_retriever", {})
         meta0["group_u32"] = u32_arr
         meta0["group_raw_rewards"] = raw_rewards_list
+        meta0["group_empty_mask"] = empty_mask
         meta0["reward_metrics"] = {
             **dict(zip(IN_PROCESS_METRIC_KEYS, metrics_f64.tolist(), strict=True)),
             "unique_weight": unique_weight,

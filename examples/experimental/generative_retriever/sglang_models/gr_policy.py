@@ -328,7 +328,7 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
             for pos, bkey in enumerate(missing_base_keys):
                 base_u32_by_q[bkey] = base_u32_mat[pos]
 
-        base_mat, unit_ub_mat, metrics_mat, vote_delta = score_batch_gpu_vectorized(
+        base_mat, unit_ub_mat, empty_mat, metrics_mat, vote_delta = score_batch_gpu_vectorized(
             scorer=self._pair_scorer,
             mapping_engine=self._mapping_engine,
             baseline_kid_cache=self._baseline_kid_cache,
@@ -350,6 +350,7 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
             token_logprobs=token_logprobs,
             base_docid_mat=base_mat,
             unit_ub_docid_mat=unit_ub_mat,
+            empty_docid_mat=empty_mat,
             metrics_mat=metrics_mat,
         )
         if device.type == "cuda" and (
