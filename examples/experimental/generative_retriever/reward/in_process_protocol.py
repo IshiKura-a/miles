@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+import json
 import os
+from pathlib import Path
 import sys
+import tempfile
 
 import numpy as np
 import torch
@@ -13,6 +16,9 @@ from examples.experimental.generative_retriever.reward.relevance_reward import (
     DOCID_TOKEN_OFFSET,
     RQ_CODE_NUM,
 )
+
+PROMPT_QUERY_PREFIX = 'Given the user Query: "'
+PROMPT_QUERY_SUFFIX = '", summarize it in one token:'
 
 # Per-beam wire columns: [tok0, tok1, tok2, tok3, lp0, lp1, lp2, lp3, base_docid_val, unit_ub_docid_val]
 IN_PROCESS_BEAM_COLS = 10
@@ -184,3 +190,126 @@ def pack_group_tokens_flat(
         len_1d[q_i] = int(p_arr.shape[0]) + RQ_CODE_NUM
         tok_chunks.extend((p_arr, tok_i32[q_i, 0]))
     return np.concatenate(tok_chunks), len_1d
+
+
+def extract_query_from_decoded_prompt(decoded: str) -> str | None:
+    """Extract normalized query text between ``PROMPT_QUERY_PREFIX`` and ``PROMPT_QUERY_SUFFIX``."""
+    start = decoded.find(PROMPT_QUERY_PREFIX)
+    if start < 0:
+        return None
+    content_start = start + len(PROMPT_QUERY_PREFIX)
+    end = decoded.rfind(PROMPT_QUERY_SUFFIX)
+    if end < content_start:
+        return None
+    q_str = decoded[content_start:end]
+    return q_str if q_str.strip() else " "
+
+
+def baseline_cache_key(query: str, market: str | None) -> str:
+    if market is None:
+        return query
+    return f"{market.strip().upper()}\x00{query}"
+
+
+def rollout_market_sideband_path(local_gpu_id: int) -> Path:
+    shm = Path("/dev/shm")
+    base_dir = shm if shm.is_dir() else Path(tempfile.gettempdir())
+    return base_dir / f"gr_rollout_markets_gpu{int(local_gpu_id)}.json"
+
+
+def write_rollout_market_sideband(
+    local_gpu_id: int,
+    market_by_query: Mapping[str, str],
+    *,
+    merge: bool = False,
+) -> None:
+    """Atomically publish per-GPU ``query -> market`` sideband metadata in ``/dev/shm``."""
+    dst = rollout_market_sideband_path(local_gpu_id)
+    payload: dict[str, str]
+    if merge and dst.is_file():
+        existing = json.loads(dst.read_text(encoding="utf-8"))
+        payload = {**existing, **market_by_query} if isinstance(existing, dict) else dict(market_by_query)
+    else:
+        payload = dict(market_by_query)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=dst.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp_path.replace(dst)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+class RolloutMarketReader:
+    """Cached ``/dev/shm`` reader reloading ``query -> market`` only when ``st_mtime_ns`` changes."""
+
+    def __init__(self) -> None:
+        self._stamp_by_gpu: dict[int, tuple[int, int]] = {}
+        self._map_by_gpu: dict[int, dict[str, str]] = {}
+
+    def load(self, local_gpu_id: int) -> dict[str, str]:
+        path = rollout_market_sideband_path(local_gpu_id)
+        if not path.is_file():
+            raise FileNotFoundError(f"Rollout market sideband file missing for GPU {local_gpu_id}: {path}")
+        st = path.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+        if self._stamp_by_gpu.get(local_gpu_id) == stamp:
+            return self._map_by_gpu[local_gpu_id]
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Invalid rollout market sideband JSON in {path}")
+        parsed = {str(k): str(v).strip().upper() for k, v in raw.items()}
+        self._stamp_by_gpu[local_gpu_id] = stamp
+        self._map_by_gpu[local_gpu_id] = parsed
+        return parsed
+
+
+def partition_conflict_free_waves(
+    query_keys: Sequence[str],
+    markets: Sequence[str],
+    batch_sz: int,
+) -> list[tuple[dict[str, str], list[tuple[int, int]]]]:
+    """Partition ``[0..N)`` into ``(market_map, [(st, ed), ...])`` waves with no ``query -> market`` ambiguity."""
+    num_q = len(query_keys)
+    if len(markets) != num_q:
+        raise ValueError(f"query_keys length {num_q} != markets length {len(markets)}")
+    if num_q == 0:
+        return []
+    if batch_sz <= 0:
+        raise ValueError(f"batch_sz must be positive, got {batch_sz}")
+
+    chunks: list[tuple[int, int, dict[str, str]]] = []
+    st = 0
+    while st < num_q:
+        limit = min(st + batch_sz, num_q)
+        chunk_map: dict[str, str] = {}
+        ed = st
+        while ed < limit:
+            qk = query_keys[ed]
+            mkt = markets[ed].strip().upper()
+            if not mkt:
+                raise ValueError(f"Empty market at rollout index {ed}")
+            prev = chunk_map.get(qk)
+            if prev is not None and prev != mkt:
+                break
+            chunk_map[qk] = mkt
+            ed += 1
+        chunks.append((st, ed, chunk_map))
+        st = ed
+
+    waves: list[tuple[dict[str, str], list[tuple[int, int]]]] = []
+    cur_map: dict[str, str] = {}
+    cur_spans: list[tuple[int, int]] = []
+    for c_st, c_ed, c_map in chunks:
+        if any(cur_map.get(k, v) != v for k, v in c_map.items()):
+            waves.append((cur_map, cur_spans))
+            cur_map = dict(c_map)
+            cur_spans = [(c_st, c_ed)]
+        else:
+            cur_map.update(c_map)
+            cur_spans.append((c_st, c_ed))
+    if cur_spans:
+        waves.append((cur_map, cur_spans))
+    return waves
+

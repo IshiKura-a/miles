@@ -68,8 +68,15 @@ def manifests_match(left: EvalManifest, right: EvalManifest) -> bool:
     return left.source == right.source and left.manifest_sha256 == right.manifest_sha256
 
 
-def eval_dir_name(manifest: EvalManifest, *, docids_per_query: int, step: int) -> str:
-    return f"{manifest.dataset_tag}_top{docids_per_query}_step{step}"
+def eval_dir_name(
+    manifest: EvalManifest,
+    *,
+    docids_per_query: int,
+    step: int,
+    market_filter: bool = False,
+) -> str:
+    mkt_suffix = "_mkt" if market_filter else ""
+    return f"{manifest.dataset_tag}_top{docids_per_query}_step{step}{mkt_suffix}"
 
 
 def baseline_cache_path(
@@ -78,10 +85,12 @@ def baseline_cache_path(
     *,
     docids_per_query: int,
     mapping_version: str,
+    market_filter: bool = False,
 ) -> Path:
+    mkt_tag = "_mkt" if market_filter else ""
     filename = (
         f"baseline_{manifest.dataset_tag}_{manifest.source_digest}"
-        f"_top{docids_per_query}_{mapping_version}.jsonl"
+        f"_top{docids_per_query}{mkt_tag}_{mapping_version}.jsonl"
     )
     return output_root / "eval_cache" / filename
 

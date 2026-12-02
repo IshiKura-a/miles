@@ -45,7 +45,16 @@ from examples.experimental.generative_retriever.services.mapping_http_app import
     build_mapping_app,
     run_mapping_cli,
 )
-from examples.experimental.generative_retriever.services.mapping_staging import RESUME_OVERLAY_FILENAME
+from examples.experimental.generative_retriever.services.mapping_staging import (
+    KEYWORDS_MARKETS_IPC_FILENAME,
+    KEYWORDS_ONLY_IPC_FILENAME,
+    KEYWORD_MKT_FLAGS_FILENAME,
+    MKT_FLAG_HAS_ALL,
+    MKT_FLAG_HAS_INTL_SPECIFIC,
+    MKT_FLAG_IN_NA,
+    RESUME_OVERLAY_FILENAME,
+    build_keyword_market_flags,
+)
 from examples.experimental.generative_retriever.utils.paths import (
     absolute_path,
     atomic_stream_copy_file,
@@ -56,6 +65,25 @@ logger = logging.getLogger(__name__)
 MAPPING_SERVICE_API_VERSION = 3
 _SERVICE_API_VERSION = MAPPING_SERVICE_API_VERSION
 _NA_LOCALE_ALIASES = frozenset({"NA", "EN-US", "EN-CA", "ES-US", "FR-CA"})
+_NA_OR_ALL_MASK = np.uint8(int(MKT_FLAG_IN_NA) | int(MKT_FLAG_HAS_ALL))
+
+
+def _has_exact_csv_token(raw: bytes | memoryview, needle: bytes) -> bool:
+    raw_bytes = bytes(raw) if isinstance(raw, memoryview) else raw
+    n = len(needle)
+    raw_len = len(raw_bytes)
+    if raw_len < n:
+        return False
+    if raw_bytes == needle:
+        return True
+    pos = raw_bytes.find(needle)
+    while pos != -1:
+        left_ok = pos == 0 or raw_bytes[pos - 1] == 44
+        right_ok = pos + n == raw_len or raw_bytes[pos + n] == 44
+        if left_ok and right_ok:
+            return True
+        pos = raw_bytes.find(needle, pos + 1)
+    return False
 
 
 class ResidentMapping:
@@ -77,8 +105,10 @@ class ResidentMapping:
         self._text_to_kid: dict[str, int] = {}
         self._decoded_kws: dict[int, str] = {}
         self._kw_array: Any = None
-        self._in_na_array: np.ndarray = np.empty(0, dtype=np.bool_)
-        self._markets_array: Any = None
+        self._mmap_refs: list[Any] = []
+        self._mkt_flags: np.ndarray = np.empty(0, dtype=np.uint8)
+        self._mkt_chunk_ends: np.ndarray = np.empty(0, dtype=np.int64)
+        self._mkt_chunk_bufs: list[tuple[np.ndarray, memoryview]] = []
         self._unique_docids_u32: np.ndarray = np.empty(0, dtype=np.uint32)
         self._csr_offsets: np.ndarray = np.empty(0, dtype=np.int64)
         self._csr_kw_ids: np.ndarray = np.empty(0, dtype=np.uint32)
@@ -88,31 +118,58 @@ class ResidentMapping:
         atexit.register(self.flush_async_saves)
         self._load_columnar(path)
 
+    def _bind_markets_column(self, mkt_col: pa.ChunkedArray) -> None:
+        self._mmap_refs.append(mkt_col)
+        lengths = [len(chunk) for chunk in mkt_col.chunks]
+        self._mkt_chunk_ends = np.cumsum(lengths, dtype=np.int64) if lengths else np.empty(0, dtype=np.int64)
+        self._mkt_chunk_bufs = [
+            (
+                np.frombuffer(chunk.buffers()[1], dtype=np.int64, offset=chunk.offset * 8, count=len(chunk) + 1),
+                memoryview(chunk.buffers()[2]),
+            )
+            for chunk in mkt_col.chunks
+        ]
+
+    def _raw_markets_slice(self, kw_id: int) -> memoryview:
+        c_idx = int(np.searchsorted(self._mkt_chunk_ends, kw_id, side="right"))
+        local_k = kw_id if c_idx == 0 else kw_id - int(self._mkt_chunk_ends[c_idx - 1])
+        offs, mv = self._mkt_chunk_bufs[c_idx]
+        return mv[int(offs[local_k]) : int(offs[local_k + 1])]
+
     def _load_columnar(self, directory: Path) -> None:
         logger.info("Loading columnar index into memory: %s", directory)
         kw_path = directory / "keywords.parquet"
         pairs_path = directory / "docid_keywords.parquet"
-        if self.read_only:
-            ipc_path = directory / "keywords_only.arrow"
-            if ipc_path.is_file():
-                mmap = pa.memory_map(str(ipc_path), "r")
-                kw_table = pa.ipc.open_file(mmap).read_all()
-            else:
-                kw_table = pq.read_table(kw_path, columns=["keyword"], memory_map=True)
-            self._kw_array = kw_table.column("keyword")
+        ipc_path = directory / KEYWORDS_ONLY_IPC_FILENAME
+        mkt_ipc_path = directory / KEYWORDS_MARKETS_IPC_FILENAME
+        flags_path = directory / KEYWORD_MKT_FLAGS_FILENAME
+
+        if ipc_path.is_file() and mkt_ipc_path.is_file() and flags_path.is_file():
+            kw_mmap = pa.memory_map(str(ipc_path), "r")
+            mkt_mmap = pa.memory_map(str(mkt_ipc_path), "r")
+            self._mmap_refs.extend((kw_mmap, mkt_mmap))
+            kw_col = pa.ipc.open_file(kw_mmap).read_all().column("keyword")
+            self._kw_array = kw_col if self.read_only else kw_col.combine_chunks()
             n_kw = len(self._kw_array)
+            self._mkt_flags = np.load(flags_path, mmap_mode="r")
+            mkt_col = pa.ipc.open_file(mkt_mmap).read_all().column("markets")
+            if len(self._mkt_flags) != n_kw or len(mkt_col) != n_kw:
+                raise ValueError(f"Staged market metadata row count mismatch in {directory}")
+            self._bind_markets_column(mkt_col)
         else:
-            kw_table = pq.read_table(
-                kw_path, columns=["keyword_id", "keyword", "in_na", "markets"], memory_map=True,
-            )
-            self._kw_array = kw_table.column("keyword").combine_chunks()
+            cols = ["keyword", "in_na", "markets"] if self.read_only else ["keyword_id", "keyword", "in_na", "markets"]
+            kw_table = pq.read_table(kw_path, columns=cols, memory_map=True)
+            kw_col = kw_table.column("keyword")
+            self._kw_array = kw_col if self.read_only else kw_col.combine_chunks()
             n_kw = len(self._kw_array)
-            if n_kw > 0:
+            if not self.read_only and n_kw > 0:
                 kid_col = kw_table.column("keyword_id")
                 if int(kid_col[0].as_py()) != 0 or int(kid_col[n_kw - 1].as_py()) != n_kw - 1:
                     raise ValueError("keywords.parquet keyword_id column must be contiguous 0..N-1")
-            self._in_na_array = kw_table.column("in_na").to_numpy(zero_copy_only=False)
-            self._markets_array = kw_table.column("markets").combine_chunks()
+            in_na_arr = kw_table.column("in_na").to_numpy(zero_copy_only=False)
+            mkt_col = kw_table.column("markets")
+            self._mkt_flags = build_keyword_market_flags(in_na_arr, mkt_col)
+            self._bind_markets_column(mkt_col)
 
         u_path = directory / "docid_unique.u32.npy"
         off_path = directory / "docid_offsets.i64.npy"
@@ -146,22 +203,41 @@ class ResidentMapping:
             return int(len(self._unique_docids_u32))
 
     def _market_allows(self, kw_id: int, target_market_upper: str) -> bool:
-        if target_market_upper in _NA_LOCALE_ALIASES and bool(self._in_na_array[kw_id]):
+        flag = int(self._mkt_flags[kw_id])
+        if flag & int(MKT_FLAG_HAS_ALL):
             return True
-        mkt_str: str = self._markets_array[kw_id].as_py()
-        if not mkt_str:
+        if target_market_upper in _NA_LOCALE_ALIASES and (flag & int(MKT_FLAG_IN_NA)):
+            return True
+        if not (flag & int(MKT_FLAG_HAS_INTL_SPECIFIC)):
             return False
-        if mkt_str == target_market_upper:
-            return True
-        n = len(target_market_upper)
-        pos = mkt_str.find(target_market_upper)
-        while pos != -1:
-            left_ok = pos == 0 or mkt_str[pos - 1] == ","
-            right_ok = pos + n == len(mkt_str) or mkt_str[pos + n] == ","
-            if left_ok and right_ok:
-                return True
-            pos = mkt_str.find(target_market_upper, pos + 1)
-        return False
+        return _has_exact_csv_token(self._raw_markets_slice(kw_id), target_market_upper.encode("ascii"))
+
+    def filter_kids_by_market(self, kids_i64: np.ndarray, target_market: str) -> np.ndarray:
+        """Return a boolean mask over ``kids_i64`` indicating which keyword IDs match ``target_market``."""
+        n = int(kids_i64.shape[0])
+        if n == 0:
+            return np.empty(0, dtype=np.bool_)
+        target_upper = target_market.strip().upper()
+        if not target_upper:
+            raise ValueError("target_market must be non-empty when filtering keywords by market")
+        uniq_kids, inv = np.unique(kids_i64, return_inverse=True)
+        flags = self._mkt_flags[uniq_kids]
+        if target_upper in _NA_LOCALE_ALIASES:
+            uniq_ok = (flags & _NA_OR_ALL_MASK) != 0
+            if target_upper != "NA":
+                check_pos = np.flatnonzero((~uniq_ok) & ((flags & MKT_FLAG_HAS_INTL_SPECIFIC) != 0))
+            else:
+                check_pos = np.empty(0, dtype=np.int64)
+        else:
+            uniq_ok = (flags & MKT_FLAG_HAS_ALL) != 0
+            check_pos = np.flatnonzero((~uniq_ok) & ((flags & MKT_FLAG_HAS_INTL_SPECIFIC) != 0))
+
+        if check_pos.size > 0:
+            needle = target_upper.encode("ascii")
+            for pos in check_pos.tolist():
+                if _has_exact_csv_token(self._raw_markets_slice(int(uniq_kids[pos])), needle):
+                    uniq_ok[pos] = True
+        return uniq_ok[inv]
 
     def _base_kw_ids_one(self, target_u32: int) -> tuple[int, ...] | None:
         idx = int(np.searchsorted(self._unique_docids_u32, np.uint32(target_u32)))
@@ -481,11 +557,18 @@ class ResidentMapping:
         u32_1d: np.ndarray,
         *,
         use_initial: bool = False,
+        group_markets: Sequence[str] | None = None,
+        group_size: int = 1,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Vectorized CSR lookup returning ``(lens_i32, edge_row_i64, flat_kids_i64)``."""
         n_rows = int(u32_1d.shape[0])
         if n_rows == 0:
             return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+        if group_markets is not None:
+            if group_size <= 0 or len(group_markets) * group_size != n_rows:
+                raise ValueError(
+                    f"group_markets length {len(group_markets)} * group_size {group_size} != {n_rows}"
+                )
         uniq_u32, inv = np.unique(u32_1d.astype(np.uint32, copy=False), return_inverse=True)
         n_uniq = int(uniq_u32.shape[0])
         pos = np.searchsorted(self._unique_docids_u32, uniq_u32)
@@ -532,6 +615,29 @@ class ResidentMapping:
         np.cumsum(row_lens, out=r_offs[1:])
         flat_kids = self._gather_csr_segments(u_kids, row_starts, row_lens, r_offs)
         edge_row = np.repeat(np.arange(n_rows, dtype=np.int64), row_lens) if len(flat_kids) > 0 else np.empty(0, dtype=np.int64)
+
+        if group_markets is not None and len(flat_kids) > 0:
+            edge_grp = edge_row // group_size
+            norm_mkts = [m.strip().upper() for m in group_markets]
+            if any(not m for m in norm_mkts):
+                raise ValueError("All group_markets entries must be non-empty when market filtering is enabled")
+            by_mkt: dict[str, list[int]] = {}
+            for g_idx, mkt in enumerate(norm_mkts):
+                by_mkt.setdefault(mkt, []).append(g_idx)
+            if len(by_mkt) == 1:
+                only_mkt = next(iter(by_mkt))
+                keep_mask = self.filter_kids_by_market(flat_kids, only_mkt)
+            else:
+                keep_mask = np.zeros(len(flat_kids), dtype=np.bool_)
+                for mkt, g_indices in by_mkt.items():
+                    in_grp = np.isin(edge_grp, np.asarray(g_indices, dtype=np.int64))
+                    sub_pos = np.flatnonzero(in_grp)
+                    if sub_pos.size > 0:
+                        keep_mask[sub_pos] = self.filter_kids_by_market(flat_kids[sub_pos], mkt)
+            flat_kids = flat_kids[keep_mask]
+            edge_row = edge_row[keep_mask]
+            row_lens = np.bincount(edge_row, minlength=n_rows).astype(np.int32)
+
         return row_lens, edge_row, flat_kids
 
     def resolve_kid_in_docid(self, u32: int, keyword: str) -> int | None:

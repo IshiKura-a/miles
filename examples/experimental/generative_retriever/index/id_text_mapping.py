@@ -167,8 +167,10 @@ def lookup_service(
                 if result.get("status") != "ok":
                     raise LookupError(f"Official mapping ID unavailable: {docid}, status={result.get('status')!r}")
                 keywords = result.get("keywords")
-                if not isinstance(keywords, list) or not keywords or any(
-                    not isinstance(text, str) or not text.strip() for text in keywords
+                if (
+                    not isinstance(keywords, list)
+                    or (market is None and not keywords)
+                    or any(not isinstance(text, str) or not text.strip() for text in keywords)
                 ):
                     raise ValueError(f"Mapping service returned invalid keyword texts for {docid}")
                 texts[docid] = tuple(keywords)

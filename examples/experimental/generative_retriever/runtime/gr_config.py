@@ -11,13 +11,20 @@ from typing import Literal, cast
 
 Doc2kMode = Literal["relevance_guided", "disabled"]
 UniqueAnnealMode = Literal["cosine", "linear", "none", "off"]
+AdvantageMode = Literal["pos_mean_quota", "pos_mean", "causal_tree"]
 RewardModeLiteral = Literal["discrete_relevance_unique", "continuous_relevance_unique"]
 
 DOC2K_MODES: tuple[Doc2kMode, ...] = ("relevance_guided", "disabled")
 UNIQUE_ANNEAL_MODES: tuple[UniqueAnnealMode, ...] = ("cosine", "linear", "none", "off")
+ADVANTAGE_MODES: tuple[AdvantageMode, ...] = (
+    "pos_mean_quota",
+    "pos_mean",
+    "causal_tree",
+)
 
 GR_CONFIG_ENV_VAR = "GR_CONFIG_JSON"
-DEFAULT_STEP_TEMPERATURES: tuple[float, float, float, float] = (0.2, 0.25, 0.6, 0.8)
+DEFAULT_STEP_TEMPERATURES: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
+DEFAULT_UNIQUE_WEIGHT = 0.5
 DEFAULT_SGLANG_WATCHDOG_TIMEOUT_SECONDS = 600
 DEFAULT_HBM_KW_MEMORY_FRACTION = 0.20
 
@@ -58,14 +65,16 @@ class GRConfig:
 
     reward_mode: RewardModeLiteral = "discrete_relevance_unique"
     step_temperatures: tuple[float, ...] = DEFAULT_STEP_TEMPERATURES
-    doc2k_mode: Doc2kMode = "relevance_guided"
-    unique_anneal_mode: UniqueAnnealMode = "cosine"
-    unique_weight_start: float = 2.0
+    doc2k_mode: Doc2kMode = "disabled"
+    unique_anneal_mode: UniqueAnnealMode = "off"
+    advantage_mode: AdvantageMode = "pos_mean_quota"
+    unique_weight_start: float = DEFAULT_UNIQUE_WEIGHT
     unique_weight_end: float = 0.0
     unique_anneal_warmup_ratio: float = 0.0
     local_rollout_batch_size: int = 125
     tree_query_chunk_size: int = 128
     hbm_kw_memory_fraction: float = DEFAULT_HBM_KW_MEMORY_FRACTION
+    market_filter: bool = False
 
     def __post_init__(self) -> None:
         normalized_temps = parse_step_temperatures(self.step_temperatures)
@@ -74,12 +83,16 @@ class GRConfig:
             raise ValueError(f"Unsupported doc2k_mode: {self.doc2k_mode!r}")
         if self.unique_anneal_mode not in UNIQUE_ANNEAL_MODES:
             raise ValueError(f"Unsupported unique_anneal_mode: {self.unique_anneal_mode!r}")
+        if self.advantage_mode not in ADVANTAGE_MODES:
+            raise ValueError(f"Unsupported advantage_mode: {self.advantage_mode!r}")
         if self.unique_weight_start < 0.0 or self.unique_weight_end < 0.0:
             raise ValueError("unique_weight_start and unique_weight_end must be non-negative")
         if not (0.0 <= self.unique_anneal_warmup_ratio < 1.0):
             raise ValueError("unique_anneal_warmup_ratio must be in [0.0, 1.0)")
         if not (0.0 <= self.hbm_kw_memory_fraction < 1.0):
             raise ValueError("hbm_kw_memory_fraction must be in [0.0, 1.0)")
+        if not isinstance(self.market_filter, bool):
+            raise TypeError(f"market_filter must be a bool, got {type(self.market_filter)!r}")
 
     @property
     def doc2k_disabled(self) -> bool:

@@ -54,19 +54,25 @@ def _score(
     queries: list[str],
     generated: list[dict[str, Any]],
     *,
+    markets: list[str] | None = None,
     docids_per_query: int = DEFAULT_EVAL_GROUP_SIZE,
 ) -> list[dict[str, Any]]:
+    if markets is not None and len(markets) != len(queries):
+        raise ValueError("markets count must match queries count")
     samples = []
-    for query, result in zip(queries, generated, strict=True):
+    for idx, (query, result) in enumerate(zip(queries, generated, strict=True)):
         if result.get("query") != query:
             raise ValueError("Policy generation service changed query ordering")
         rows = result.get("docids")
         if not isinstance(rows, list) or len(rows) != docids_per_query:
             raise ValueError(f"Policy generation service must return {docids_per_query} doc IDs")
-        samples.append({
+        sample_payload: dict[str, Any] = {
             "query": query,
             "docids": [row["positional_docid"] for row in rows],
-        })
+        }
+        if markets is not None:
+            sample_payload["market"] = markets[idx]
+        samples.append(sample_payload)
     response = client.post(url, json={"samples": samples})
     response.raise_for_status()
     payload = response.json()
@@ -78,11 +84,16 @@ def _score(
     version, model = payload.get("mapping_version"), payload.get("relevance_model")
     if not isinstance(version, str) or not version or not isinstance(model, str) or not model:
         raise ValueError("Good-count service returned invalid scoring provenance")
+    allow_empty_scores = markets is not None
     for query, result in zip(queries, results, strict=True):
         if not isinstance(result, dict) or result.get("query") != query:
             raise ValueError("Good-count service changed query ordering")
         scores = result.get("keyword_scores")
-        if not isinstance(scores, list) or not scores or result.get("keyword_count") != len(scores):
+        if (
+            not isinstance(scores, list)
+            or (not allow_empty_scores and not scores)
+            or result.get("keyword_count") != len(scores)
+        ):
             raise ValueError("Good-count service returned invalid keyword scores")
         by_keyword = {}
         for row in scores:
@@ -225,6 +236,7 @@ def _summary(
     median, p10, p90, p95, p99 = np.quantile(counts, [0.50, 0.10, 0.90, 0.95, 0.99])
     summary = {
         "queries": len(rows),
+        "empty_keyword_queries": sum(1 for row in rows if not row["keyword_scores"]),
         "good_count_total": int(np.sum(counts)),
         "zero_fraction": float(np.mean(counts == 0)),
         "mean": float(np.mean(counts)),
@@ -295,6 +307,13 @@ def format_summary_table(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _extract_manifest_market(row: dict[str, Any], *, source: Path) -> str:
+    market = row.get("market")
+    if not isinstance(market, str) or not market.strip():
+        raise ValueError(f"market_filter=True requires non-empty string 'market' in {source}: {row.get('query')!r}")
+    return market.strip()
+
+
 def run(
     *,
     mode: str,
@@ -306,6 +325,7 @@ def run(
     batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     docids_per_query: int = DEFAULT_EVAL_GROUP_SIZE,
     score_head: Literal["sm", "pm"] = "sm",
+    market_filter: bool = False,
     summary_output: Path | None = None,
 ) -> dict[str, Any] | None:
     if mode not in ("baseline", "policy"):
@@ -322,6 +342,9 @@ def run(
     manifest_by_query = _index_rows(manifest_rows, source=manifest)
     if not manifest_rows:
         raise ValueError("Evaluation manifest must not be empty")
+    if market_filter:
+        for row in manifest_rows:
+            _extract_manifest_market(row, source=manifest)
     baseline_by_query = (
         _index_rows(_read_jsonl(baseline_results), source=baseline_results)
         if baseline_results is not None
@@ -371,6 +394,11 @@ def run(
                 for start in range(0, len(pending), batch_size):
                     batch = pending[start:start + batch_size]
                     queries = [row["query"] for row in batch]
+                    batch_markets = (
+                        [_extract_manifest_market(row, source=manifest) for row in batch]
+                        if market_filter
+                        else None
+                    )
                     generated = generation_future.result()
                     next_batch = pending[start + batch_size:start + 2 * batch_size]
                     if next_batch:
@@ -379,6 +407,7 @@ def run(
                         )
                     scored = _score(
                         client, score_url, queries, generated,
+                        markets=batch_markets,
                         docids_per_query=docids_per_query,
                     )
                     output_rows = []
@@ -437,6 +466,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=DEFAULT_EVAL_BATCH_SIZE)
     parser.add_argument("--docids-per-query", type=int, default=DEFAULT_EVAL_GROUP_SIZE)
     parser.add_argument("--score-head", choices=("sm", "pm"), default="sm")
+    parser.add_argument("--market-filter", action="store_true")
     parser.add_argument("--summary-output", type=Path)
     args = parser.parse_args()
     run(
@@ -449,6 +479,7 @@ def main() -> None:
         batch_size=args.batch_size,
         docids_per_query=args.docids_per_query,
         score_head=args.score_head,
+        market_filter=args.market_filter,
         summary_output=args.summary_output,
     )
 

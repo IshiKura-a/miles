@@ -203,34 +203,43 @@ unique_bonus = pm_unique_bonus + sm_unique_bonus
 ### `discrete_relevance_unique`
 
 ```text
-p_ref_m(q) = max(p_base_m(q), p_group_m(q)),   m in {PM, SM}
-discrete_base = (P - p_ref_PM(q)) + (S - p_ref_SM(q))
-R_discrete = discrete_base + unique_bonus
+p_ref_PM(q) = sum_{g,k} (P / c_q(k)) / sum_{g,k} (1 / c_q(k))
+p_ref_SM(q) = sum_{g,k} (S / c_q(k)) / sum_{g,k} (1 / c_q(k))
+u_1(q, k)   = 0.5 * Q * (U_PM * P + U_SM * S)
+u_ref(q)    = sum_{g,k} (u_1 / c_q(k)) / sum_{g,k} (1 / c_q(k))
+discrete_base     = (P - p_ref_PM(q)) + (S - p_ref_SM(q))
+centered_unique   = w * (u_1(q, k) - u_ref(q))
+R_discrete        = discrete_base + centered_unique
 ```
 
-- 默认训练模式；`p_ref_m(q)` 为零超参自适应棘轮 Dinkelbach 水位（取冻结 Baseline 唯一词池合格率与当前 Rollout 组唯一词池合格率之最大者）；`unique_bonus` 默认按 `--unique-anneal-mode cosine` 从 `2.0` 余弦退火至 `0.0`（支持 `cosine`、`linear`、`none`、`off`）；`--reward-mode` 可切换。
+- 默认训练模式（实现于 [gpu_batch_scorer.py](../../examples/experimental/generative_retriever/reward/gpu_batch_scorer.py)）；相关性水位 `p_ref_PM(q), p_ref_SM(q)` 与增量新词水位 `u_ref(q)` 均为当前 Rollout 512 桶去重唯一词池 $\mathcal{K}_{512}(q)$ 上的等权算术平均（无需外部参考模型的输出全集分母，仅需外部已知好词集 $B_{\text{PM}}(q), B_{\text{SM}}(q)$）；默认 `--unique-anneal-mode off`（不加 unique bonus，$w = 0.0$；如需启用增量奖励，支持切换 `none`、`cosine`、`linear` 并由 `--unique-weight-start` 指定初始权重，默认 `0.5`）；`--reward-mode` 可切换。
 
 ### `continuous_relevance_unique`
 
 ```text
 continuous_base = (W_PM - p_ref_PM(q)) + (W_SM - p_ref_SM(q))
-R_continuous = continuous_base + unique_bonus
+R_continuous    = continuous_base + centered_unique
 ```
 
 - 阈值以下的 relevance 提供连续 shaping signal；训练中作为 shadow metric 汇报。
 
 ### Doc ID reward、4 层因果前缀树 Credit Assignment 与耦合 `doc2k` 更新
 
+- **Doc ID `docid2keyword` 市场过滤（`--market-filter`，不传时关闭）**：
+  对齐线上 `docid2keyword` 查表阶段的 Market 过滤行为，传入 `--market-filter` 时按每条 Query 的 `market` 对桶 $d$ 展开词集过滤为 $K_m(d)$（北美 locale 匹配 `in_na == True`；任意包含 `ALL` 或 `<LANG>-ALL` 通配码（如 `EN-ALL`、`ZH-ALL`）的 keyword **不看语言前缀，匹配全部 market**；其余精确匹配 `markets` 集合；省略 `--market-filter` 时关闭过滤）：
+  - 当 $|K_m(d)| \ge 1$ 时，水位线 $\bar{g}_{\text{PM}}(q), \bar{g}_{\text{SM}}(q), \bar{u}_1(q)$、组内词频 $c_q(k)$ 与桶大小分母 $\sqrt{|K_m(d)|}$ 均在过滤后的本市场词集上计算；
+  - 当 $|K_m(d)| = 0$（整桶词均被 `market` 过滤清空）时，赋予与 1-词零分死桶等价的负奖励 $R_{\text{docid}}(q, d) = -\big(\bar{g}_{\text{PM}}(q) + \bar{g}_{\text{SM}}(q) + w \cdot \bar{u}_1(q)\big) = -\bar{s}(q)$，避免空桶得 `0.0` 分免死。
 - **Doc ID Reward（纯几何平均分母）**：
-  对同一个 doc ID $d$ 对应的去重 keyword 集合 $K(d)$ 按组内词频折减求和后除以纯几何平均分母 $\sqrt{\max(|K(d)|, 1)}$：
-  `R_docid(q, d) = sum_{k in K(d)} (R_keyword(q, k) / c_q(k)) / sqrt(max(|K(d)|, 1))`。
-- **4 层因果 RQ 前缀树 Credit Assignment**（[gr_policy.py](../../examples/experimental/generative_retriever/sglang_models/gr_policy.py) / [rollout_metrics.py](../../examples/experimental/generative_retriever/reward/rollout_metrics.py)）：
-  在同一 query 的 rollout group 内对 512 个候选 doc ID 的原始 reward 按 4 层 RQ 前缀树自底向上聚合子树 `top-k` 均值（`TREE_CREDIT_TOP_K = (8, 4, 2)`，分别对应 depth 1 / 2 / 3），按层赋予因果后缀算术平均回报（depth 0..2 分别为 `(v0+v1+v2+r)/4`、`(v1+v2+r)/3`、`(v2+r)/2`，第 4 层叶子 token 严格仅使用叶子自身 `r`，配合 `--eps-clip-c 3.0` Dual-Clip PPO 防负优势长尾梯度尖峰）。
+  对同一个 doc ID $d$ 对应的去重 keyword 集合 $K_m(d)$（未传 `--market-filter` 时为全集 $K(d)$）按组内词频折减求和后除以纯几何平均分母 $\sqrt{\max(|K_m(d)|, 1)}$：
+  `R_docid(q, d) = sum_{k in K_m(d)} (R_keyword(q, k) / c_q(k)) / sqrt(max(|K_m(d)|, 1))`（若 $|K_m(d)| = 0$ 则为 $-\bar{s}(q)$）。
+- **轨迹优势构造（`--advantage-mode {pos_mean_quota,pos_mean,causal_tree}`，默认 `pos_mean_quota`）**（[rollout_metrics.py](../../examples/experimental/generative_retriever/reward/rollout_metrics.py)）：
+  - **`pos_mean_quota`（默认主线，配合默认 `--step-temperatures 1.0`）**：移除跨层前缀光环（4 个 RQ token 共享纯叶子优势），以组内正奖励均值 $\mu_+(q) = \mathbb{E}[R \mid R > 0]$ 为门槛划分真胜者集合 $W(q)$（自然胜者数 $M_+(q) = |W(q)|$），对正优势乘以零超参自适应胜者配额阻尼 $\operatorname{clip}(1 - M_+(q)\,\pi_{\text{old}}(d),\, 0,\, 1)$ 后执行采样内严格零和平衡与单位 RMS 归一化（详见 [generative-retriever-ablation-study.md](./generative-retriever-ablation-study.md) §1.4；无裁剪单变量对照为 `--advantage-mode pos_mean`）。
+  - **`causal_tree`（历史前缀树模式）**：在同一 query 的 rollout group 内对 512 个候选 doc ID 的原始 reward 按 4 层 RQ 前缀树自底向上聚合子树 `top-k` 均值（`TREE_CREDIT_TOP_K = (8, 4, 2)`，分别对应 depth 1 / 2 / 3），按层赋予因果后缀算术平均回报（depth 0..2 分别为 `(v0+v1+v2+r)/4`、`(v1+v2+r)/3`、`(v2+r)/2`，第 4 层叶子 token 严格仅使用叶子自身 `r`，配合 `--eps-clip-c 3.0` Dual-Clip PPO 防负优势长尾梯度尖峰）。
 - **耦合 `doc2k` 在线动态映射更新（全局 `(10, 32)` 投票同步）**：
   每个 rollout step 期间，各 GPU 上的 SGLang 引擎在进程内打分后将本步候选投票追加写入本地 `/tmp/gr_doc2k_local_gpu{local_gpu}.delta.bin`；权重更新时，FSDP learner 通过 `GRStage5Policy._sync_global_doc2k_votes` 汇总全集群投票并写出 `/tmp/gr_doc2k_global_gpu{local_gpu}.pkl`，供同卡 SGLang 引擎在下一次 rollout 前就地更新内存中的 `ResidentMapping`（同一 rollout 内映射不变）：
-  1. **Tail-to-Head 相关性制导同子树共投注入**：按策略真实对数概率排序划分头部（前 `DOC2K_HEAD_RANK_CUTOFF = 64`）与尾部，将尾部同时满足 `PM >= 0.58 and SM >= 0.82` 且双头 Unique 的好词，优先路由至已命中 `PM > 0`、共享 L3 `(c0,c1,c2)` 或 L2 `(c0,c1)` 前缀且词数 `< 10`（第一梯队）或 `< 32`（第二梯队）的头部 doc ID，全集群累计被至少 `DOC2K_ADD_MIN_QUERIES = 10` 个不同 query 验证通过后注入（每 query 最多投票 `DOC2K_MAX_ADDS_PER_QUERY = 8` 个，单 doc ID 词数上限 `DOCID_MAX_KEYWORDS = 150`）；
+  1. **Tail-to-Head 相关性制导同子树共投注入**：按策略真实对数概率排序划分头部（`pos_mean` / `pos_mean_quota` 下取当前 query 自然胜者数 $M_+(q)$，`causal_tree` 下回退至 `DOC2K_HEAD_RANK_CUTOFF = 64`）与尾部，将尾部同时满足 `PM >= 0.58 and SM >= 0.82` 且双头 Unique 的好词，优先路由至已命中 `PM > 0`、共享 L3 `(c0,c1,c2)` 或 L2 `(c0,c1)` 前缀且词数 `< 10`（第一梯队）或 `< 32`（第二梯队）的头部 doc ID，全集群累计被至少 `DOC2K_ADD_MIN_QUERIES = 10` 个不同 query 验证通过后注入（每 query 最多投票 `DOC2K_MAX_ADDS_PER_QUERY = 8` 个，单 doc ID 词数上限 `DOCID_MAX_KEYWORDS = 150`）；
   2. **大桶冗余死词裁剪（`DOC2K_PRUNE_FLOOR = 32` 下界与 `degree > 1` 保护）**：对词数 `> DOC2K_PRUNE_FLOOR = 32` 的肥桶 doc ID，每当全集群累计被至少 `DOC2K_PRUNE_MIN_QUERIES = 32` 个不同 query 召回时，裁剪该窗口内 0 次过 PM 阈值且非孤儿（`degree > 1`）的冗余边，且每桶至少保留 `32` 个词。
-  同时，Baseline 始终查询初始静态映射（`use_initial=True`），保证 $B(q)$ 参照系固定不变。保存 checkpoint 时（默认 `save_interval=5`），`save_doc2k_mapping` 先在本地 `/tmp` 暂存映射快照（`overlay.parquet` 与基础索引符号链接），再异步同步至 `$cosmos_data_path` 下的 `checkpoints/iter_XXXXXXX/mapping/`。通过结构化参数 `--doc2k-mode {relevance_guided,disabled}` 可切换相关性制导动态索引或完全静态索引模式。
+  同时，Baseline 始终查询初始静态映射（`use_initial=True`），保证 $B(q)$ 参照系固定不变。保存 checkpoint 时（默认 `save_interval=5`），`save_doc2k_mapping` 先在本地 `/tmp` 暂存映射快照（`overlay.parquet` 与基础索引符号链接），再异步同步至 `$cosmos_data_path` 下的 `checkpoints/iter_XXXXXXX/mapping/`。通过结构化参数 `--doc2k-mode {disabled,relevance_guided}` 切换静态索引（**当前默认 `disabled`，训练期不更新 lookup 映射**）或相关性制导动态索引模式。
 
 GRPO launcher 以 `--reward-mode` 指定训练模式，HTTP reward 请求用 `reward_mode`；
 默认 `discrete_relevance_unique`。W&B 汇报 PM/SM 原始分数、pass、threshold
@@ -265,7 +274,7 @@ HTTP reward hook 对每个 sample 返回一个 doc ID 的平均 keyword reward�
 
 - [constrained_decode.py](../../examples/experimental/generative_retriever/model/constrained_decode.py)
   使用当前映射的 ID 前缀约束（`SortedU32Constraint`）。训练阶段 Baseline 为确定性 top-512 beam，训练 rollout 为
-  constrained 512-beam Kool et al. Stochastic Beam Search 无放回采样（`decoding_mode="beam_sample"`，`temperature=0.4`，每 query 返回 512 个互不重复的有效 doc ID 及 4 个 decoder token logprob）。
+  constrained 512-beam Kool et al. Stochastic Beam Search 无放回采样（`decoding_mode="beam_sample"`，默认 `--step-temperatures 1.0` 全层无偏采样，每 query 返回 512 个互不重复的有效 doc ID 及 4 个 decoder token logprob）。
 - 每张 GPU 运行 1 个 SGLang 引擎（`--rollout-num-gpus-per-engine 1 --sglang-dp-size 1`），托管 [gr_policy.py](../../examples/experimental/generative_retriever/sglang_models/gr_policy.py) 中的 `GRQwen3ForDocIDGeneration`：
   - 进程内同时驻留可训练 Policy（Qwen3-4B + `docEnc2decoder` + `decoder` + `lm_head`）、冻结 Baseline（top-512 beam，带 32,768 条 LRU 缓存）、本地 `/tmp` 零拷贝 Arrow `mmap` `ResidentMapping`、以及同卡 `RelevanceScorer`（含节点级 `/dev/shm` 共享 keyword 向量表 `gr_kw_shm_v1_*` 与进程内 L1 score cache）和向量化 4 层前缀树 credit assignment。
   - Rollout 客户端 [sglang_encode_generate.py](../../examples/experimental/generative_retriever/model/sglang_encode_generate.py) 自动从 SGLang router `/workers` 发现全部引擎直连地址，通过 `aiohttp` $O(1)$ round-robin 并发请求 `/v1/embeddings`（`encoding_format="base64"`），单次返回 `512 × 10 + 40 = 5160` 个 `float32`（每条 beam 的 4 个 token、4 个 logprob、credited reward、raw reward 及 40 项汇总/缓存指标），通过 `--rollout-max-in-flight-groups` 控制在途 query group 窗口（单机 `512`、多机 `512n`）。
@@ -296,10 +305,10 @@ HTTP reward hook 对每个 sample 返回一个 doc ID 的平均 keyword reward�
 
 ```bash
 uv run --env-file .env python -m examples.experimental.generative_retriever.run_grpo \
-  --run-id <run_id>
+  --run-id <run_id> --market-filter
 
 uv run --env-file .env python -m examples.experimental.generative_retriever.run_grpo \
-  --run-id <existing_run_id> --resume
+  --run-id <existing_run_id> --market-filter --resume
 ```
 
 ### 64-sample 单步容量
@@ -397,11 +406,12 @@ CUDA_VISIBLE_DEVICES=4,5 uv run python -m \
 
 - **全卡 Colocated 架构**：集群内全部 `16n` 张 GPU 同时承载 SGLang Rollout 引擎（每卡 1 个实例，进程内含 Policy、Frozen Baseline、零拷贝 Arrow `ResidentMapping`、同卡 `RelevanceScorer` 及节点内 `/dev/shm` 共享 keyword 向量表）与 FSDP Learner（节点内 8 卡 FSDP 分片、跨 `2n` 台节点 HSDP 副本 `--dp-replicate-size 2n`）。
 - **单步吞吐与 Batch 规模**：每对节点（16 卡）每步处理 **`16,000` query × `512` sample**，因此 `n` 对节点每步处理 **`16,000n` query × `512` sample**（两机 16 卡为 `16,000` query/step，`global_batch_size = 8,192,000n`；八机 64 卡 `n=4` 为 `64,000` query/step，`global_batch_size = 32,768,000`；同时在途 query group 上限 `rollout_max_in_flight_groups = 512n`，`sglang_server_concurrency = 16,384n`，`micro_batch_size = 5,120`）。
-- **1500 万条数据完整 1 Epoch 步数**：完整遍历 `15,000,000` 条数据且不越界回绕的最大 optimizer step 数为 **`937 // n`**：
-  - `n=1`（两机 16 卡）：**`937` 步**（消费 `14,992,000` 条）；
-  - `n=3`（六机 48 卡）：**`312` 步**（消费 `14,976,000` 条）；
-  - `n=4`（八机 64 卡）：**`234` 步**（`234 × 64,000 = 14,976,000` 条，占全量 99.84%）。
-  支持 `--num-rollout` 指定不超过该上限的短验收步骤；正式训练省略此参数。
+- **1500 万条数据 Epoch 步数与多轮回绕**：单轮（1 Epoch）步数为 **`937 // n`**：
+  - `n=1`（两机 16 卡）：**`937` 步/Epoch**（消费 `14,992,000` 条）；
+  - `n=2`（四机 32 卡）：**`468` 步/Epoch**（消费 `14,976,000` 条）；
+  - `n=3`（六机 48 卡）：**`312` 步/Epoch**（消费 `14,976,000` 条）；
+  - `n=4`（八机 64 卡）：**`234` 步/Epoch**（`234 × 64,000 = 14,976,000` 条，占全量 99.84%）。
+  支持 `--epochs <E>`（默认 `1`，总步数 `(937 // n) * E`，如八机 64 卡 `--epochs 3` 为 `702` 步）或 `--num-rollout` 显式指定任意正整数步数；跨 Epoch 边界时 `GRRolloutDataSource` 按 `seed + epoch_id` 自动重排洗牌，`save / load` 按 `divmod(position, len(dataset))` 精确保存与恢复 `(epoch_id, sample_offset)` 游标，且 `unique_weight` 退火自动跨越完整 `num_rollout` 总步数。
   此精确遍历前提是每轮无请求或 group 失败；否则现有 rollout 会
   跳过失败 group 并补取 query，不能将运行结果视为精确遍历。
   旧 run `261021-114423-121` 在早期 rollout 已跳过失败 group，即使其
@@ -432,22 +442,22 @@ source .venv/activate-rocm.sh
 # 不启动服务或 GPU 任务：核对固定输入、1500 万行、训练参数与 W&B 开关。
 uv run --no-sync --env-file .env python -m \
   examples.experimental.generative_retriever.run_grpo_multinode_async \
-  --hosts node-0,node-1 --run-id <run_id> --dry-run
+  --hosts node-0,node-1 --run-id <run_id> --market-filter --dry-run
 
 # 两机 16 卡（n=1）：16000 query/step × 937 step = 14,992,000 条。
 uv run --no-sync --env-file .env python -m \
   examples.experimental.generative_retriever.run_grpo_multinode_async \
-  --hosts node-0,node-1 --run-id <run_id>
+  --hosts node-0,node-1 --run-id <run_id> --market-filter
 
 # 同一配置的断点续跑，--num-rollout 始终表示总步骤数。
 uv run --no-sync --env-file .env python -m \
   examples.experimental.generative_retriever.run_grpo_multinode_async \
-  --hosts node-0,node-1 --run-id <run_id> --resume
+  --hosts node-0,node-1 --run-id <run_id> --market-filter --resume
 
 # 八机 64 卡（n=4）：64000 query/step × 234 step = 14,976,000 条。
 uv run --no-sync --env-file .env python -m \
   examples.experimental.generative_retriever.run_grpo_multinode_async \
-  --hosts node-0,node-1,node-2,node-3,node-4,node-5,node-6,node-7 --run-id <another_run_id>
+  --hosts node-0,node-1,node-2,node-3,node-4,node-5,node-6,node-7 --run-id <another_run_id> --market-filter
 ```
 
 入口只在 Ray 端口（`16380`）未占用时建立本次运行所需的 Ray 集群，不终止别的任务；
@@ -532,9 +542,24 @@ mapping 版本和 relevance 模型路径；policy 同时保存 PM/SM 的 good co
 同时汇报：
 
 - 顶层 `good_count` 统计：total、zero fraction、mean、median、p10、p90、p95、p99、max，
+  `empty_keyword_queries`（`market_filter` 下 64 个 DocID 展开词全被滤空的 query 数），
   以及 `pm_good_density`、`pm_good_rate`、`sm_good_density`、`sm_good_rate`、
   `baseline_keywords_per_query`、`policy_keywords_per_query`；
-- `overall_quality` 与 `unique_gain`（含 `pm`、`sm`、`pm_or_sm` 三种口径）。
+- `overall_quality` 与 `unique_gain`（含 `pm`、`sm`、`pm_or_sm` 三种口径）；
+- `run_eval.py` 与 `good_count_eval.py` 通过 `--market-filter` 开启市场过滤（开启时输出目录与 `eval_cache/baseline_*_mkt_*.jsonl` 自动带 `_mkt` 后缀与未过滤缓存隔离；不传 `--market-filter` 时关闭过滤）。
+
+#### PM / SM 业务口径与评测解读共识
+
+- **线上收益主驱动为 PM**：经验上线上 Flight 的核心收益主要来自 **PM**（Phrase Match，`score[1] >= 0.58`），**SM**（Smart Match，`score[2] >= 0.82`）单独很难转化为线上 gain；离线评测与 DSAT 归因应以 **PM** 为主口径，不单独因 SM 回落而反向压制 PM。
+- **线上选型优先级（RPM 优先 + NA 高权重）**：选型决策优先保证 **RPM**，再看 DSAT（RPM 偏低时 DSAT 控制无意义）；**NA** 虽仅占总流量约 `30%`，但经验上贡献约 **`60%` 的 RPM**，因此在权衡 NA 纯度/收益与 INTL 覆盖时需充分考虑 NA 的高商业权重。
+- **GCQC PM / SM 的方向不对称性**：
+  - **PM（Phrase Match）** 语义为“Query 蕴含 Keyword”，因此天然允许并偏爱比 Query 更泛的上位词（`kw ⊊ q`，如 `bellefontaine movie theater -> movie theater`、`red crock pot ... -> all kitchen products`），但会严格拒杀比 Query 更具体/带额外修饰或竞品的词（`q ⊊ kw`）；
+  - **SM（Smart Match）** 反而放行下位具体词、渠道词与竞品替代词（如 `all kind of cereal -> kelloggs cereal cheerios`、`suresmile -> invisalign`），但因 `0.82` 阈值对过度丢实体/丢地域的上位大词给低分。
+- **泛化词（`PM↑ / SM↓`）不自动视为 bad pattern / DSAT**：这类更泛化的 PM 合格词虽从点击（CTR）角度较难，但往往具备更深的广告主竞价覆盖、可能对 **CPC** 与竞价充分度有正向帮助（在 800 条线上 AQP 成对数据中，剔除 market-filter 失血与 L3 坍缩后，`PM Good Rate >= +5pt & SM Good Rate <= -10pt` 切片的线上 `Kw 228.1 -> 328.9`、`Listing 300.9 -> 364.7`、`Campaign 160.6 -> 188.6`、`IG1 0.733 -> 0.746` 均为正向）。后续 DSAT 挖掘应聚焦于真正的业务受损模式（跨市场过滤失血、`MKT PM` 暴跌/归零、GCQC OOD 盲区垃圾桶、以及双头语义跑偏），而非将 `PM↑ / SM↓` 直接归类为 bad pattern。
+- **GCQC 打分器 OOD 假阳盲区与评测监控约定**：实测 `GCQC/GV2.1/ForArcher/Large` 对 OOD / 生僻实体 / 单词 / 含数字短 query 存在跨类目假阳盲区，会驱动长程 RL 发生“打地鼠式”定向 Reward Hacking（无过滤时钻入 `L1=226` 日语时尚，开启 `--market-filter` 封堵后同一批 query 迁移至带 `ZH-ALL` 的 `L1=92` 中文电子元器件）。该现象根因在打分器本身而非 `market-filter` 规则；离线验收应同步监控跨 query Top 高频单 DocID 异常暴涨，并将挖掘出的 OOD 假阳反馈给 GCQC 作为 Hard Negatives。
+- **正式 Flight 评测对齐与 FUSE 注意事项**：
+  - 正式选型评测以 `--market-filter` 为线上真实口径，并补充 `--docids-per-query 128` 对齐线上 beam 规模（避免仅看 `beam=64` 低估 NA 尾段边际质量与兜底能力）；
+  - AzureML FUSE 客户端存在单节点陈旧内容缓存风险（曾出现单节点读出过期的 `latest_checkpointed_iteration.txt`），正式续训与离线评测建议显式指定 `--step`（或跨节点校验）。
 
 Mapping 查询按最多 4,096 个不同 ID 分批；baseline 服务缓存 query 生成结果。
 
@@ -560,19 +585,19 @@ Mapping 查询按最多 4,096 个不同 ID 分批；baseline 服务缓存 query 
 ```bash
 # 一键运行单机八卡 10,000-query top-64 离线评测（未指定 --step 时自动读取 latest_checkpointed_iteration.txt）
 uv run --env-file .env python -m examples.experimental.generative_retriever.run_eval \
-  --run-id <run_id> --step <step>
+  --run-id <run_id> --step <step> --market-filter
 
 # 或在已启动本地服务（30488 / 30587 / 30588 / 30689）时单独调用底层评测 CLI：
 EVAL_ROOT="$cosmos_data_path/local/User/zihao/online_rl/gr_offline_syn/<run_id>/eval/<eval_id>"
 
 uv run python -m examples.experimental.generative_retriever.eval.good_count_eval \
-  --mode baseline --docids-per-query 64 --batch-size 1024 \
+  --mode baseline --docids-per-query 64 --batch-size 1024 --market-filter \
   --manifest "$EVAL_ROOT/queries.jsonl" --output "$EVAL_ROOT/baseline.jsonl" \
   --generate-url http://127.0.0.1:30587/generate \
   --score-url http://127.0.0.1:30689/score
 
 uv run python -m examples.experimental.generative_retriever.eval.good_count_eval \
-  --mode policy --docids-per-query 64 --batch-size 1024 --score-head pm \
+  --mode policy --docids-per-query 64 --batch-size 1024 --score-head pm --market-filter \
   --manifest "$EVAL_ROOT/queries.jsonl" \
   --baseline-results "$EVAL_ROOT/baseline.jsonl" \
   --output "$EVAL_ROOT/policy.jsonl" \

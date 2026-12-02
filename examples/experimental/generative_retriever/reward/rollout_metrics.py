@@ -14,6 +14,10 @@ from examples.experimental.generative_retriever.reward.relevance_reward import (
     RQ_CODE_NUM,
     TREE_CREDIT_TOP_K,
 )
+from examples.experimental.generative_retriever.runtime.gr_config import (
+    AdvantageMode,
+    GRConfig,
+)
 from miles.utils.metric_utils import compute_rollout_step
 from miles.utils.tracking_utils import tracking
 
@@ -114,6 +118,90 @@ def normalize_group_advantages_tensor(
         std = returns_t.std(dim=1, keepdim=True)
         centered = torch.where(std > 0, centered / (std + 1e-6), centered)
     return centered
+
+
+def compute_pos_mean_advantages(
+    raw_rewards_2d: torch.Tensor,
+    token_logprobs_3d: torch.Tensor | None = None,
+    *,
+    adaptive_quota: bool = False,
+) -> torch.Tensor:
+    """Compute beam-agnostic positive-mean zero-sum unit-RMS trajectory advantages ``[B, G, C]``."""
+    rw = raw_rewards_2d.to(torch.float32)
+    if rw.shape[1] <= 1:
+        return torch.zeros((*rw.shape, RQ_CODE_NUM), dtype=torch.float32, device=rw.device)
+    std = rw.std(dim=1, keepdim=True)
+    has_var = std > 1.0e-12
+    grp_mean = rw.mean(dim=1, keepdim=True)
+    pos_mask = rw > 0.0
+    pos_count = pos_mask.sum(dim=1, keepdim=True).clamp_min(1)
+    pos_mean = torch.where(pos_mask, rw, 0.0).sum(dim=1, keepdim=True) / pos_count
+    has_strict_above_pos_mean = (rw > (pos_mean + 1.0e-12)).any(dim=1, keepdim=True)
+    thresh = torch.where(has_strict_above_pos_mean, pos_mean, grp_mean)
+    adv_1d = torch.where(has_var, (rw - thresh) / (std + 1.0e-6), torch.zeros_like(rw))
+
+    above_mask = adv_1d > 0.0
+    if adaptive_quota:
+        if token_logprobs_3d is None:
+            raise ValueError("token_logprobs_3d is required when adaptive_quota=True")
+        m_winners = above_mask.sum(dim=1, keepdim=True).to(torch.float32).clamp_min(1.0)
+        seq_probs = token_logprobs_3d.to(torch.float32).sum(dim=-1).clamp(max=0.0).exp()
+        headroom = (1.0 - m_winners * seq_probs).clamp(min=0.0, max=1.0)
+        pos_part = torch.where(above_mask, adv_1d * headroom, 0.0)
+    else:
+        pos_part = torch.where(above_mask, adv_1d, 0.0)
+
+    pos_sum = pos_part.sum(dim=1, keepdim=True)
+    neg_sum = torch.where(~above_mask, -adv_1d, 0.0).sum(dim=1, keepdim=True)
+    active = has_var & (pos_sum > 1.0e-6) & (neg_sum > 1.0e-6)
+    balanced = torch.where(above_mask, pos_part, adv_1d * (pos_sum / neg_sum.clamp_min(1.0e-6)))
+    rms = balanced.square().mean(dim=1, keepdim=True).sqrt().clamp_min(1.0e-6)
+    out_1d = torch.where(active, balanced / rms, torch.zeros_like(adv_1d))
+    return out_1d.unsqueeze(-1).expand(-1, -1, RQ_CODE_NUM).contiguous()
+
+
+def build_rollout_advantages_3d(
+    u32_mat: np.ndarray,
+    raw_f64: np.ndarray,
+    lp_f32: np.ndarray,
+    *,
+    advantage_mode: AdvantageMode,
+    rewards_norm: bool,
+    grpo_std_norm: bool,
+) -> tuple[torch.Tensor, np.ndarray]:
+    """Compute ``(advantages_3d, summary_credit_2d)`` for one rollout shard."""
+    if advantage_mode == "pos_mean_quota":
+        return (
+            compute_pos_mean_advantages(
+                torch.from_numpy(raw_f64),
+                torch.from_numpy(lp_f32),
+                adaptive_quota=True,
+            ),
+            raw_f64,
+        )
+    if advantage_mode == "pos_mean":
+        return compute_pos_mean_advantages(torch.from_numpy(raw_f64)), raw_f64
+    if advantage_mode == "causal_tree":
+        causal_3d = compute_causal_tree_credit_3d(u32_mat, raw_f64)
+        cred_f64 = causal_3d[:, :, 0].astype(np.float64)
+        adv_3d = normalize_group_advantages_tensor(
+            torch.from_numpy(causal_3d),
+            rewards_norm=rewards_norm,
+            grpo_std_norm=grpo_std_norm,
+        )
+        return adv_3d, cred_f64
+    raise ValueError(f"Unsupported advantage_mode: {advantage_mode!r}")
+
+
+def summarize_rollout_prob_concentration(lp_3d: np.ndarray) -> tuple[float, float]:
+    """Return ``(top16_prob_mass_sum, sampled_prob_mass_sum)`` across query groups."""
+    if lp_3d.size == 0:
+        return 0.0, 0.0
+    seq_p = np.exp(np.clip(lp_3d.astype(np.float64, copy=False).sum(axis=-1), a_min=None, a_max=0.0))
+    top_n = min(16, seq_p.shape[1])
+    top16_sum = float(np.sum(np.partition(seq_p, seq_p.shape[1] - top_n, axis=1)[:, -top_n:]))
+    samp_sum = float(np.sum(seq_p))
+    return top16_sum, samp_sum
 
 
 def _is_regular_group_layout(samples: list[Any], g_size: int) -> bool:
@@ -239,12 +327,28 @@ def convert_gr_samples_to_train_data(args: Any, samples: list[Any]) -> dict[str,
         raise ValueError("GR sample conversion requires precomputed causal returns and raw rewards on regular groups")
     grpo_std = args.advantage_estimator in ["grpo", "gspo"] and bool(args.grpo_std_normalization)
     if n > 0:
-        r_3d = torch.from_numpy(causal_2d).view(-1, g_size, RQ_CODE_NUM)
-        norm_3d = normalize_group_advantages_tensor(
-            r_3d,
-            rewards_norm=bool(args.rewards_normalization),
-            grpo_std_norm=grpo_std,
-        )
+        mode = GRConfig.from_env().advantage_mode
+        if mode in {"pos_mean", "pos_mean_quota"}:
+            lp_np = np.asarray([s.rollout_log_probs for s in samples], dtype=np.float32).reshape(-1, g_size, RQ_CODE_NUM)
+            raw_2d = np.asarray(raw_rewards, dtype=np.float64).reshape(-1, g_size)
+            u32_dummy = np.zeros_like(raw_2d, dtype=np.uint32)
+            norm_3d, _ = build_rollout_advantages_3d(
+                u32_dummy,
+                raw_2d,
+                lp_np,
+                advantage_mode=mode,
+                rewards_norm=bool(args.rewards_normalization),
+                grpo_std_norm=grpo_std,
+            )
+        elif mode == "causal_tree":
+            r_3d = torch.from_numpy(causal_2d).view(-1, g_size, RQ_CODE_NUM)
+            norm_3d = normalize_group_advantages_tensor(
+                r_3d,
+                rewards_norm=bool(args.rewards_normalization),
+                grpo_std_norm=grpo_std,
+            )
+        else:
+            raise ValueError(f"Unsupported advantage_mode: {mode!r}")
         norm_rewards: list[Any] = norm_3d.reshape(-1, RQ_CODE_NUM).tolist()
     else:
         raw_rewards = []

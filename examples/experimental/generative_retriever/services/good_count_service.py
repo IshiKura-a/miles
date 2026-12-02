@@ -33,6 +33,7 @@ from examples.experimental.generative_retriever.reward.relevance_reward import (
 class GoodCountSample(BaseModel):
     query: str
     docids: Annotated[list[PositionalID], Field(min_length=1, max_length=MAX_DOCIDS_PER_QUERY)]
+    market: str | None = None
 
     @field_validator("query")
     @classmethod
@@ -47,6 +48,16 @@ class GoodCountSample(BaseModel):
         for docid in docids:
             validate_docid(docid)
         return docids
+
+    @field_validator("market")
+    @classmethod
+    def validate_market(cls, market: str | None) -> str | None:
+        if market is None:
+            return None
+        stripped = market.strip().upper()
+        if not stripped:
+            raise ValueError("Market must be non-empty when provided")
+        return stripped
 
 
 class GoodCountRequest(BaseModel):
@@ -84,15 +95,27 @@ class GoodCountPool:
         self._client = httpx.Client(timeout=300.0, trust_env=False)
 
     def score(self, request: GoodCountRequest) -> dict[str, Any]:
-        mapping = lookup_service(
-            self.mapping_url,
-            (docid for sample in request.samples for docid in sample.docids),
-
-            use_initial=self.use_initial,
-            client=self._client,
-        )
+        docids_by_market: dict[str | None, list[PositionalID]] = {}
+        for sample in request.samples:
+            docids_by_market.setdefault(sample.market, []).extend(sample.docids)
+        mapping_by_market = {
+            mkt: lookup_service(
+                self.mapping_url,
+                docids,
+                market=mkt,
+                use_initial=self.use_initial,
+                client=self._client,
+            )
+            for mkt, docids in docids_by_market.items()
+        }
         keywords_by_sample = [
-            list(dict.fromkeys(keyword for docid in sample.docids for keyword in mapping[docid]))
+            list(
+                dict.fromkeys(
+                    keyword
+                    for docid in sample.docids
+                    for keyword in mapping_by_market[sample.market][docid]
+                )
+            )
             for sample in request.samples
         ]
         pairs = [
@@ -100,7 +123,7 @@ class GoodCountPool:
             for sample, keywords in zip(request.samples, keywords_by_sample, strict=True)
             for keyword in keywords
         ]
-        pair_scores = self.scorer.score(pairs)
+        pair_scores = self.scorer.score(pairs) if pairs else {}
         results = []
         for sample, keywords in zip(request.samples, keywords_by_sample, strict=True):
             scores = [

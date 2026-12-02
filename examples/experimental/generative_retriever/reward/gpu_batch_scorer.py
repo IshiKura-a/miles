@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import time
+from typing import cast
 
 import numpy as np
 import torch
@@ -10,11 +12,13 @@ import torch
 from examples.experimental.generative_retriever.index.doc2k_voting import (
     Doc2kVoteDelta,
     compute_head_cutoff,
+    compute_natural_winner_counts,
     partition_head_and_tail_indices,
     record_query_enrichment_votes,
 )
 from examples.experimental.generative_retriever.reward.in_process_protocol import (
     IN_PROCESS_METRIC_KEYS,
+    baseline_cache_key,
 )
 from examples.experimental.generative_retriever.reward.precompiled_keywords import (
     BaselineKidSets,
@@ -87,21 +91,26 @@ def compute_dinkelbach_watermarks_gpu(
     num_queries: int,
     edge_query_idx: torch.Tensor,
     inv_freq: torch.Tensor,
-    pm_pass: torch.Tensor,
-    sm_pass: torch.Tensor,
-    base_p_pm: torch.Tensor,
-    base_p_sm: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute per-query ``(p_ref_pm, p_ref_sm)`` self-ratcheting Dinkelbach watermarks."""
+    pm_rel: torch.Tensor,
+    sm_rel: torch.Tensor,
+    unit_ub: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute per-query deduplicated ``(p_ref_pm, p_ref_sm, u_ref)`` rollout watermarks."""
+    zeros = torch.zeros(num_queries, dtype=torch.float64, device=inv_freq.device)
     if edge_query_idx.numel() == 0:
-        return base_p_pm, base_p_sm
-    grp_u_cols = torch.stack((inv_freq, pm_pass * inv_freq, sm_pass * inv_freq), dim=1)
-    grp_u_sums = torch.zeros((num_queries, 3), dtype=torch.float64, device=inv_freq.device)
+        return zeros, zeros, zeros
+    grp_u_cols = torch.stack(
+        (inv_freq, pm_rel * inv_freq, sm_rel * inv_freq, unit_ub * inv_freq),
+        dim=1,
+    )
+    grp_u_sums = torch.zeros((num_queries, 4), dtype=torch.float64, device=inv_freq.device)
     grp_u_sums.index_add_(0, edge_query_idx, grp_u_cols)
     denom_u = grp_u_sums[:, 0].clamp_min(1.0)
-    p_ref_pm = torch.maximum(base_p_pm, grp_u_sums[:, 1] / denom_u)
-    p_ref_sm = torch.maximum(base_p_sm, grp_u_sums[:, 2] / denom_u)
-    return p_ref_pm, p_ref_sm
+    return (
+        grp_u_sums[:, 1] / denom_u,
+        grp_u_sums[:, 2] / denom_u,
+        grp_u_sums[:, 3] / denom_u,
+    )
 
 
 def _reduce_edge_metrics_gpu(
@@ -115,8 +124,6 @@ def _reduce_edge_metrics_gpu(
     pm_sm_pol: torch.Tensor,
     sorted_bpm_gpu: torch.Tensor,
     sorted_bsm_gpu: torch.Tensor,
-    base_p_pm_gpu: torch.Tensor,
-    base_p_sm_gpu: torch.Tensor,
     gr_config: GRConfig,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor]:
     device = pol_lens_gpu.device
@@ -149,26 +156,32 @@ def _reduce_edge_metrics_gpu(
     rel_el = p_ok | s_ok
     any_u = u_pm | u_sm
 
-    # Store unit (unique_weight = 1.0) bonus components; caller scales linearly by step unique_weight.
+    # Store centered unit (unique_weight = 1.0) bonus components; caller scales linearly by step unique_weight.
     unit_pm_ub = torch.where(pm_u_el, 0.5 * rel_q, 0.0)
     unit_sm_ub = torch.where(sm_u_el, 0.5 * rel_q, 0.0)
     unit_ub = unit_pm_ub + unit_sm_ub
 
     is_cont = gr_config.reward_mode == "continuous_relevance_unique"
+    pm_rel = norm_pm if is_cont else pm_p
+    sm_rel = norm_sm if is_cont else sm_p
     base_raw = cont_b if is_cont else disc_b
+    centered_ub = unit_ub
     if e_pol > 0:
-        p_ref_pm, p_ref_sm = compute_dinkelbach_watermarks_gpu(
+        p_ref_pm, p_ref_sm, u_ref = compute_dinkelbach_watermarks_gpu(
             num_queries=n_valid,
             edge_query_idx=pol_edge_v_gpu,
             inv_freq=inv_freq,
-            pm_pass=pm_p,
-            sm_pass=sm_p,
-            base_p_pm=base_p_pm_gpu,
-            base_p_sm=base_p_sm_gpu,
+            pm_rel=pm_rel,
+            sm_rel=sm_rel,
+            unit_ub=unit_ub,
         )
         base_raw = base_raw - (p_ref_pm + p_ref_sm)[pol_edge_v_gpu]
+        centered_ub = unit_ub - u_ref[pol_edge_v_gpu]
+    else:
+        zeros_q = torch.zeros(n_valid, dtype=torch.float64, device=device)
+        p_ref_pm = p_ref_sm = u_ref = zeros_q
     base_rew = base_raw * inv_freq
-    unit_ub_rew = unit_ub * inv_freq
+    unit_ub_rew = centered_ub * inv_freq
 
     edge_cols = torch.stack(
         (
@@ -205,6 +218,16 @@ def _reduce_edge_metrics_gpu(
     sample_sums = torch.zeros((n_samples, 27), dtype=torch.float64, device=device)
     if e_pol > 0:
         sample_sums.index_add_(0, pol_edge_s_gpu, edge_cols)
+        empty_mask_1d = pol_lens_gpu == 0
+        if bool(empty_mask_1d.any().item()):
+            sample_v_gpu = torch.div(
+                torch.arange(n_samples, device=device, dtype=torch.int64),
+                group_size,
+                rounding_mode="floor",
+            )
+            empty_v = sample_v_gpu[empty_mask_1d]
+            sample_sums[empty_mask_1d, 16] = -(p_ref_pm + p_ref_sm)[empty_v]
+            sample_sums[empty_mask_1d, 26] = -u_ref[empty_v]
 
     denom_f64 = docid_denominator_gpu(pol_lens_gpu.to(torch.float64))
     base_docid_np = (sample_sums[:, 16] / denom_f64).view(n_valid, group_size).detach().cpu().numpy().astype(np.float32)
@@ -240,6 +263,7 @@ def accumulate_batch_doc2k_votes(
     token_logprobs: torch.Tensor,
     valid_rows: list[int],
     group_size: int,
+    head_cutoffs: np.ndarray | None = None,
 ) -> Doc2kVoteDelta:
     """Extract fat-bucket survival edges and head-enrichment votes into a compact ``Doc2kVoteDelta``."""
     delta = Doc2kVoteDelta()
@@ -264,8 +288,7 @@ def accumulate_batch_doc2k_votes(
     fp_bounds = np.searchsorted(fp_s_np, np.arange(n_valid * group_size + 1))
     ug_bounds = np.searchsorted(ug_s_np, np.arange(n_valid * group_size + 1))
     lp_np_all = token_logprobs[valid_rows].detach().cpu().numpy().sum(axis=-1)
-    head_cutoff = compute_head_cutoff(group_size)
-    can_enrich = group_size >= DOC2K_MIN_GROUP_SAMPLES and group_size > head_cutoff
+    default_cutoff = compute_head_cutoff(group_size)
 
     for v in range(n_valid):
         s_base = v * group_size
@@ -287,9 +310,18 @@ def accumulate_batch_doc2k_votes(
                     edge = (u32_val, int(kid_p))
                     delta.edge_passes[edge] = delta.edge_passes.get(edge, 0) + 1
 
-        if not can_enrich or int(ug_bounds[s_base + group_size]) == int(ug_bounds[s_base]):
+        row_cutoff = int(head_cutoffs[v]) if head_cutoffs is not None else default_cutoff
+        if (
+            group_size < DOC2K_MIN_GROUP_SAMPLES
+            or not (0 < row_cutoff < group_size)
+            or int(ug_bounds[s_base + group_size]) == int(ug_bounds[s_base])
+        ):
             continue
-        head_indices, tail_indices = partition_head_and_tail_indices(group_size, lp_np_all[v])
+        head_indices, tail_indices = partition_head_and_tail_indices(
+            group_size,
+            lp_np_all[v],
+            head_cutoff=row_cutoff,
+        )
         head_chunks = [all_kids_cpu[r_offs[s_base + hi] : r_offs[s_base + hi + 1]] for hi in head_indices]
         head_kids_set = set(np.concatenate(head_chunks).tolist()) if head_chunks else set()
         tail_ug_slices = [ug_kid_np[int(ug_bounds[s_base + ti]) : int(ug_bounds[s_base + ti + 1])] for ti in tail_indices]
@@ -311,8 +343,9 @@ def _lookup_policy_and_baseline_edges(
     mapping_engine: ResidentMapping,
     pol_valid_u32: np.ndarray,
     valid_queries: list[str],
+    valid_markets: list[str] | None,
     q_to_uidx: dict[str, int],
-    baseline_u32_by_q: dict[str, np.ndarray],
+    miss_entries: list[tuple[str, str, str | None, np.ndarray]],
     group_size: int,
     device: torch.device,
 ) -> tuple[np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor, list[str], np.ndarray, np.ndarray, torch.Tensor, torch.Tensor, int]:
@@ -320,6 +353,8 @@ def _lookup_policy_and_baseline_edges(
     pol_lens_np, pol_edge_s_np, pol_edge_kid_np = mapping_engine.lookup_flat_kids_csr(
         pol_valid_u32.reshape(-1),
         use_initial=False,
+        group_markets=valid_markets,
+        group_size=group_size,
     )
     e_pol = int(pol_edge_kid_np.shape[0])
     pol_edge_s_gpu = torch.from_numpy(pol_edge_s_np).to(device=device, non_blocking=True)
@@ -327,16 +362,19 @@ def _lookup_policy_and_baseline_edges(
     pol_edge_v_gpu = torch.div(pol_edge_s_gpu, group_size, rounding_mode="floor")
     pol_qk_gpu = (v_quidx_gpu[pol_edge_v_gpu] << 32) | pol_edge_kid_gpu
 
-    miss_q_list = list(baseline_u32_by_q.keys())
-    if miss_q_list:
-        base_u32_stack = np.stack([baseline_u32_by_q[q] for q in miss_q_list], axis=0)
+    miss_keys = [entry[0] for entry in miss_entries]
+    if miss_entries:
+        base_u32_stack = np.stack([entry[3] for entry in miss_entries], axis=0)
         b_cols = base_u32_stack.shape[1]
+        miss_markets = cast(list[str] | None, [entry[2] for entry in miss_entries] if valid_markets is not None else None)
         _, base_edge_s_np, base_edge_kid_np = mapping_engine.lookup_flat_kids_csr(
             base_u32_stack.reshape(-1),
             use_initial=True,
+            group_markets=miss_markets,
+            group_size=b_cols,
         )
         base_edge_m_np = base_edge_s_np // b_cols
-        miss_quidx_gpu = torch.as_tensor([q_to_uidx[q] for q in miss_q_list], dtype=torch.int64, device=device)
+        miss_quidx_gpu = torch.as_tensor([q_to_uidx[entry[1]] for entry in miss_entries], dtype=torch.int64, device=device)
         base_edge_m_gpu = torch.from_numpy(base_edge_m_np).to(device=device, non_blocking=True)
         base_edge_kid_gpu = torch.from_numpy(base_edge_kid_np).to(device=device, non_blocking=True)
         all_qk_gpu = torch.cat((pol_qk_gpu, (miss_quidx_gpu[base_edge_m_gpu] << 32) | base_edge_kid_gpu), dim=0)
@@ -350,7 +388,7 @@ def _lookup_policy_and_baseline_edges(
         pol_edge_s_gpu,
         pol_edge_v_gpu,
         pol_edge_kid_gpu,
-        miss_q_list,
+        miss_keys,
         base_edge_m_np,
         base_edge_kid_np,
         unique_qk_gpu,
@@ -365,6 +403,7 @@ def score_batch_gpu_vectorized(
     mapping_engine: ResidentMapping,
     baseline_kid_cache: LRUCache[str, BaselineKidSets],
     queries: list[str | None],
+    markets: Sequence[str | None] | None = None,
     pol_u32: np.ndarray,
     token_logprobs: torch.Tensor,
     baseline_u32_by_q: dict[str, np.ndarray],
@@ -376,12 +415,21 @@ def score_batch_gpu_vectorized(
     started = time.perf_counter()
     device = scorer.device
     batch_size, group_size = pol_u32.shape
+    if gr_config.market_filter and (markets is None or len(markets) != batch_size):
+        raise ValueError("score_batch_gpu_vectorized requires per-row markets when gr_config.market_filter=True")
     valid_rows: list[int] = []
     valid_queries: list[str] = []
+    valid_markets: list[str] | None = [] if gr_config.market_filter else None
     for idx, q in enumerate(queries):
         if q is not None:
             valid_rows.append(idx)
             valid_queries.append(q)
+            if valid_markets is not None:
+                assert markets is not None
+                raw_mkt = markets[idx]
+                if not isinstance(raw_mkt, str) or not raw_mkt.strip():
+                    raise ValueError(f"Empty market for valid rollout query at row {idx}: {q!r}")
+                valid_markets.append(raw_mkt.strip().upper())
     n_valid = len(valid_rows)
     if n_valid == 0:
         zeros_2d = np.zeros((batch_size, group_size), dtype=np.float32)
@@ -395,12 +443,28 @@ def score_batch_gpu_vectorized(
     unique_queries: list[str] = list(dict.fromkeys(valid_queries))
     q_to_uidx: dict[str, int] = {q: idx for idx, q in enumerate(unique_queries)}
     pol_valid_u32 = pol_u32[valid_rows]
+    valid_bkeys: list[str] = []
+    miss_entries: list[tuple[str, str, str | None, np.ndarray]] = []
+    seen_miss: set[str] = set()
+    for v_idx, q_str in enumerate(valid_queries):
+        mkt_str = None if valid_markets is None else valid_markets[v_idx]
+        bkey = baseline_cache_key(q_str, mkt_str)
+        valid_bkeys.append(bkey)
+        if bkey in seen_miss or baseline_kid_cache.get(bkey) is not None:
+            continue
+        u32_row = baseline_u32_by_q.get(bkey)
+        if u32_row is None and mkt_str is not None:
+            u32_row = baseline_u32_by_q.get(q_str)
+        if u32_row is not None:
+            seen_miss.add(bkey)
+            miss_entries.append((bkey, q_str, mkt_str, u32_row))
+
     (
         pol_lens_np,
         pol_edge_s_gpu,
         pol_edge_v_gpu,
         pol_edge_kid_gpu,
-        miss_q_list,
+        miss_keys,
         base_edge_m_np,
         base_edge_kid_np,
         unique_qk_gpu,
@@ -410,15 +474,16 @@ def score_batch_gpu_vectorized(
         mapping_engine=mapping_engine,
         pol_valid_u32=pol_valid_u32,
         valid_queries=valid_queries,
+        valid_markets=valid_markets,
         q_to_uidx=q_to_uidx,
-        baseline_u32_by_q=baseline_u32_by_q,
+        miss_entries=miss_entries,
         group_size=group_size,
         device=device,
     )
 
     pm_sm_gpu, delta_stats = scorer.score_packed_qk_gpu(unique_queries, unique_qk_gpu)
     _populate_missing_baselines(
-        miss_q_list=miss_q_list,
+        miss_q_list=miss_keys,
         base_edge_m_np=base_edge_m_np,
         base_edge_kid_np=base_edge_kid_np,
         pm_sm_gpu=pm_sm_gpu,
@@ -428,16 +493,12 @@ def score_batch_gpu_vectorized(
 
     base_pm_list: list[frozenset[int]] = []
     base_sm_list: list[frozenset[int]] = []
-    base_p_pm_vals: list[float] = []
-    base_p_sm_vals: list[float] = []
-    for q_str in valid_queries:
-        bset = baseline_kid_cache.get(q_str)
-        assert bset is not None
+    for bkey in valid_bkeys:
+        bset = baseline_kid_cache.get(bkey)
+        if bset is None:
+            raise KeyError(f"Missing baseline keyword set for key {bkey!r}")
         base_pm_list.append(bset.pm)
         base_sm_list.append(bset.sm)
-        denom_b = float(bset.total_unique_kids)
-        base_p_pm_vals.append(len(bset.pm) / denom_b if denom_b > 0.0 else 0.0)
-        base_p_sm_vals.append(len(bset.sm) / denom_b if denom_b > 0.0 else 0.0)
 
     (
         base_valid_np,
@@ -457,13 +518,17 @@ def score_batch_gpu_vectorized(
         pm_sm_pol=pm_sm_gpu[inv_all_gpu[:e_pol]],
         sorted_bpm_gpu=pack_vk_sorted(base_pm_list, device),
         sorted_bsm_gpu=pack_vk_sorted(base_sm_list, device),
-        base_p_pm_gpu=torch.as_tensor(base_p_pm_vals, dtype=torch.float64, device=device),
-        base_p_sm_gpu=torch.as_tensor(base_p_sm_vals, dtype=torch.float64, device=device),
         gr_config=gr_config,
     )
 
-    vote_delta = (
-        accumulate_batch_doc2k_votes(
+    if not gr_config.doc2k_disabled:
+        effective_uw = 0.0 if gr_config.unique_anneal_mode == "off" else float(gr_config.unique_weight_start)
+        head_cutoffs = (
+            compute_natural_winner_counts(base_valid_np + effective_uw * unit_ub_valid_np)
+            if gr_config.advantage_mode in {"pos_mean_quota", "pos_mean"}
+            else None
+        )
+        vote_delta = accumulate_batch_doc2k_votes(
             pol_valid_u32=pol_valid_u32,
             pol_lens_np=pol_lens_np,
             pol_edge_s_gpu=pol_edge_s_gpu,
@@ -474,10 +539,10 @@ def score_batch_gpu_vectorized(
             token_logprobs=token_logprobs,
             valid_rows=valid_rows,
             group_size=group_size,
+            head_cutoffs=head_cutoffs,
         )
-        if not gr_config.doc2k_disabled
-        else Doc2kVoteDelta()
-    )
+    else:
+        vote_delta = Doc2kVoteDelta()
 
     base_mat = np.zeros((batch_size, group_size), dtype=np.float32)
     unit_ub_mat = np.zeros((batch_size, group_size), dtype=np.float32)

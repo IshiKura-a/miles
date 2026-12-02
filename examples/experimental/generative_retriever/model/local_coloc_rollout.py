@@ -23,8 +23,11 @@ from examples.experimental.generative_retriever.index.data_source import GRRollo
 from examples.experimental.generative_retriever.reward.in_process_protocol import (
     IN_PROCESS_METRIC_KEYS,
     expected_in_process_embedding_width,
+    extract_query_from_decoded_prompt,
     pack_group_tokens_flat,
+    partition_conflict_free_waves,
     unpack_in_process_embedding,
+    write_rollout_market_sideband,
 )
 from examples.experimental.generative_retriever.reward.relevance_reward import (
     QUERY_MAX_TOKENS,
@@ -32,10 +35,10 @@ from examples.experimental.generative_retriever.reward.relevance_reward import (
 )
 from examples.experimental.generative_retriever.reward.rollout_metrics import (
     add_distribution_metrics,
-    compute_causal_tree_credit_3d,
-    normalize_group_advantages_tensor,
+    build_rollout_advantages_3d,
+    summarize_rollout_prob_concentration,
 )
-from examples.experimental.generative_retriever.runtime.gr_config import GRConfig
+from examples.experimental.generative_retriever.runtime.gr_config import AdvantageMode, GRConfig
 from miles.rollout.base_types import (
     BaseRolloutFn,
     RolloutFnConstructorInput,
@@ -69,14 +72,35 @@ def batch_encode_prompts(
     chat_pair: tuple[str, str],
     queries: list[str],
 ) -> list[list[int]]:
+    prompt_ids, _ = batch_encode_prompts_with_keys(tokenizer, chat_pair, queries, extract_keys=False)
+    return prompt_ids
+
+
+def batch_encode_prompts_with_keys(
+    tokenizer: Any,
+    chat_pair: tuple[str, str],
+    queries: list[str],
+    *,
+    extract_keys: bool = True,
+) -> tuple[list[list[int]], list[str]]:
     if not queries:
-        return []
+        return [], []
     raw_ids = tokenizer(queries, add_special_tokens=False)["input_ids"]
     trunc_ids = [ids[:QUERY_MAX_TOKENS] for ids in raw_ids]
     trunc_texts = tokenizer.batch_decode(trunc_ids, skip_special_tokens=False)
     p0, p1 = chat_pair
     rendered = [f"{p0}{txt}{p1}" for txt in trunc_texts]
-    return [list(ids) for ids in tokenizer(rendered, add_special_tokens=False)["input_ids"]]
+    prompt_ids = [list(ids) for ids in tokenizer(rendered, add_special_tokens=False)["input_ids"]]
+    if not extract_keys:
+        return prompt_ids, []
+    decoded_prompts = tokenizer.batch_decode(prompt_ids, skip_special_tokens=False)
+    query_keys: list[str] = []
+    for idx, decoded in enumerate(decoded_prompts):
+        q_key = extract_query_from_decoded_prompt(decoded)
+        if q_key is None:
+            raise ValueError(f"Failed to extract query key from encoded rollout prompt at index {idx}")
+        query_keys.append(q_key)
+    return prompt_ids, query_keys
 
 
 def build_local_gpu_shard(
@@ -89,6 +113,7 @@ def build_local_gpu_shard(
     unique_weight: float,
     rewards_norm: bool,
     grpo_std_norm: bool,
+    advantage_mode: AdvantageMode = "pos_mean_quota",
 ) -> tuple[Box, dict[str, Any]]:
     """Convert raw SGLang embeddings for one local GPU into a zero-copy compact DP shard + summary."""
     num_q = len(prompt_ids_list)
@@ -101,11 +126,13 @@ def build_local_gpu_shard(
 
     s_u32 = np.sort(u32_mat, axis=1)
     distinct_sum = float(np.sum(1.0 + np.sum(s_u32[:, 1:] != s_u32[:, :-1], axis=1).astype(np.float64)))
+    top16_mass_sum, samp_mass_sum = summarize_rollout_prob_concentration(lp_f32)
 
-    causal_3d = compute_causal_tree_credit_3d(u32_mat, raw_f64)
-    cred_f64 = causal_3d[:, :, 0].astype(np.float64)
-    norm_3d = normalize_group_advantages_tensor(
-        torch.from_numpy(causal_3d),
+    norm_3d, cred_f64 = build_rollout_advantages_3d(
+        u32_mat,
+        raw_f64,
+        lp_f32,
+        advantage_mode=advantage_mode,
         rewards_norm=rewards_norm,
         grpo_std_norm=grpo_std_norm,
     )
@@ -116,15 +143,7 @@ def build_local_gpu_shard(
     ranges_arr = ordered_cred[:, -1] - ordered_cred[:, 0]
     top_gaps_arr = ordered_cred[:, -1] - ordered_cred[:, -2] if group_size > 1 else np.zeros(num_q, dtype=np.float64)
     unique_cnt_arr = 1.0 + np.sum(ordered_cred[:, 1:] != ordered_cred[:, :-1], axis=1).astype(np.float64)
-
-    centered_cred = cred_f64 - np.mean(cred_f64, axis=1, keepdims=True)
-    if rewards_norm and grpo_std_norm:
-        norm_cred_1d = centered_cred / np.where(stds_arr[:, None] > 0, stds_arr[:, None] + 1e-6, 1.0)
-    elif rewards_norm:
-        norm_cred_1d = centered_cred
-    else:
-        norm_cred_1d = cred_f64
-    abs_1d = np.abs(norm_cred_1d)
+    abs_1d = norm_3d[:, :, 0].detach().abs().cpu().numpy().astype(np.float64)
 
     flat_tokens_i32, token_lengths_i32 = pack_group_tokens_flat(
         prompt_ids_list,
@@ -155,6 +174,8 @@ def build_local_gpu_shard(
         "adv_abs_sum": float(np.sum(abs_1d)),
         "adv_abs_max": float(np.max(abs_1d)) if abs_1d.size > 0 else 0.0,
         "distinct_sum": distinct_sum,
+        "top16_mass_sum": top16_mass_sum,
+        "samp_mass_sum": samp_mass_sum,
         "raw_sum": float(np.sum(raw_f64)),
         "all_zero_cnt": int(np.sum(raw_zero_mask & (np.round(raw_f64[:, 0], 1) == 0.0))),
         "all_one_cnt": int(np.sum(raw_zero_mask & (np.round(raw_f64[:, 0], 1) == 1.0))),
@@ -211,6 +232,12 @@ def aggregate_cluster_rollout_metrics(
     extra["rollout/generative_retriever/distinct_docid_ratio"] = sum(
         float(s["distinct_sum"]) for s in summaries
     ) / float(total_q * group_size)
+    extra["rollout/generative_retriever/top16_prob_mass"] = sum(
+        float(s["top16_mass_sum"]) for s in summaries
+    ) / float(total_q)
+    extra["rollout/generative_retriever/sampled512_prob_mass"] = sum(
+        float(s["samp_mass_sum"]) for s in summaries
+    ) / float(total_q)
     total_resp_tokens = float(total_samples * RQ_CODE_NUM)
     safe_time = max(1e-6, rollout_time)
     return {
@@ -272,6 +299,7 @@ class _NodeColocRolloutWorker:
         group_size: int,
         rewards_norm: bool,
         grpo_std_norm: bool,
+        advantage_mode: AdvantageMode = "pos_mean_quota",
     ) -> None:
         self.local_urls = list(local_urls)
         self.gpus_per_node = len(self.local_urls)
@@ -279,6 +307,7 @@ class _NodeColocRolloutWorker:
         self.group_size = group_size
         self.rewards_norm = rewards_norm
         self.grpo_std_norm = grpo_std_norm
+        self.advantage_mode: AdvantageMode = advantage_mode
         self.tokenizer = AutoTokenizer.from_pretrained(hf_checkpoint, trust_remote_code=True)
         self.pad_tok_id = int(self.tokenizer.pad_token_id)
         sentinel = "__GR_QUERY_PLACEHOLDER__"
@@ -290,6 +319,23 @@ class _NodeColocRolloutWorker:
         p0, p1 = tmpl.split(sentinel)
         self.chat_pair = (p0, p1)
         self._pool = ThreadPoolExecutor(max_workers=max(1, self.gpus_per_node))
+        self._gpu_ids_by_slot: list[int] | None = None
+
+    def _ensure_local_gpu_ids(self) -> list[int]:
+        if self._gpu_ids_by_slot is not None:
+            return self._gpu_ids_by_slot
+        gpu_ids: list[int] = []
+        for url in self.local_urls:
+            resp = httpx.get(f"{url}/server_info", timeout=30.0)
+            resp.raise_for_status()
+            info = resp.json()
+            if not isinstance(info, dict) or "base_gpu_id" not in info:
+                raise RuntimeError(f"SGLang /server_info missing base_gpu_id at {url}")
+            gpu_ids.append(int(info["base_gpu_id"]))
+        if len(set(gpu_ids)) != len(self.local_urls):
+            raise RuntimeError(f"Duplicate base_gpu_id across local SGLang workers: {gpu_ids}")
+        self._gpu_ids_by_slot = gpu_ids
+        return gpu_ids
 
     async def _post_batch(
         self,
@@ -334,6 +380,10 @@ class _NodeColocRolloutWorker:
         batch_sz: int,
         expected_width: int,
         unique_weight: float,
+        *,
+        local_gpu_id: int | None = None,
+        query_keys_slice: list[str] | None = None,
+        markets_slice: list[str] | None = None,
     ) -> tuple[Box, dict[str, Any]]:
         num_q = len(prompt_ids_slice)
         out_mat = np.empty((num_q, expected_width), dtype=np.float32)
@@ -343,7 +393,15 @@ class _NodeColocRolloutWorker:
             async with sem:
                 out_mat[st:ed] = await self._post_batch(session, base_url, prompt_ids_slice[st:ed], expected_width)
 
-        await asyncio.gather(*(_chunk_job(st, min(st + batch_sz, num_q)) for st in range(0, num_q, batch_sz)))
+        if markets_slice is None:
+            await asyncio.gather(*(_chunk_job(st, min(st + batch_sz, num_q)) for st in range(0, num_q, batch_sz)))
+        else:
+            if local_gpu_id is None or query_keys_slice is None:
+                raise ValueError("local_gpu_id and query_keys_slice are required when markets_slice is provided")
+            waves = partition_conflict_free_waves(query_keys_slice, markets_slice, batch_sz)
+            for wave_map, spans in waves:
+                write_rollout_market_sideband(local_gpu_id, wave_map)
+                await asyncio.gather(*(_chunk_job(st, ed) for st, ed in spans))
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             self._pool,
@@ -356,6 +414,7 @@ class _NodeColocRolloutWorker:
                 unique_weight=unique_weight,
                 rewards_norm=self.rewards_norm,
                 grpo_std_norm=self.grpo_std_norm,
+                advantage_mode=self.advantage_mode,
             ),
         )
 
@@ -365,13 +424,23 @@ class _NodeColocRolloutWorker:
         node_base_sample_idx: int,
         batch_sz: int,
         unique_weight: float,
+        markets: list[str] | None = None,
     ) -> tuple[list[Box], list[dict[str, Any]]]:
-        prompt_ids_all = batch_encode_prompts(self.tokenizer, self.chat_pair, queries)
+        use_markets = markets is not None
+        if use_markets and len(markets) != len(queries):
+            raise ValueError(f"markets count {len(markets)} != queries count {len(queries)}")
+        prompt_ids_all, query_keys_all = batch_encode_prompts_with_keys(
+            self.tokenizer,
+            self.chat_pair,
+            queries,
+            extract_keys=use_markets,
+        )
         n_total = len(prompt_ids_all)
         if n_total % self.gpus_per_node != 0:
             raise ValueError(f"Node query count {n_total} must be divisible by {self.gpus_per_node}")
         per_gpu = n_total // self.gpus_per_node
         expected_width = expected_in_process_embedding_width(self.group_size)
+        gpu_ids = self._ensure_local_gpu_ids() if use_markets else [None] * self.gpus_per_node
 
         connector = aiohttp.TCPConnector(limit=0, limit_per_host=0, keepalive_timeout=600)
         timeout = aiohttp.ClientTimeout(
@@ -391,6 +460,9 @@ class _NodeColocRolloutWorker:
                         batch_sz,
                         expected_width,
                         unique_weight,
+                        local_gpu_id=gpu_ids[g],
+                        query_keys_slice=query_keys_all[g * per_gpu : (g + 1) * per_gpu] if use_markets else None,
+                        markets_slice=markets[g * per_gpu : (g + 1) * per_gpu] if markets is not None else None,
                     )
                     for g in range(self.gpus_per_node)
                 )
@@ -437,6 +509,7 @@ class GRLocalColocatedRolloutFn(BaseRolloutFn):
                 group_size=int(self.args.n_samples_per_prompt),
                 rewards_norm=bool(self.args.rewards_normalization),
                 grpo_std_norm=grpo_std,
+                advantage_mode=self.gr_config.advantage_mode,
             )
             for host_ip, urls in worker_groups
         ]
@@ -459,13 +532,23 @@ class GRLocalColocatedRolloutFn(BaseRolloutFn):
             int(self.args.num_rollout or 1),
         )
 
-        prompts, _, start_sample_idx = self.data_source.pop_prompt_batch(total_q)
+        prompts, raw_markets, _, start_sample_idx = self.data_source.pop_prompt_batch_with_markets(total_q)
+        validated_markets: list[str] | None = None
+        if self.gr_config.market_filter:
+            validated_markets = []
+            for idx, mkt in enumerate(raw_markets):
+                if mkt is None or not mkt.strip():
+                    raise ValueError(
+                        f"GR market_filter=True requires non-empty 'market' on every prompt sample (missing at {idx})"
+                    )
+                validated_markets.append(mkt.strip().upper())
         futures = [
             workers[k].run_node_step.remote(
                 prompts[k * per_node_q : (k + 1) * per_node_q],
                 start_sample_idx + k * per_node_q * group_size,
                 self.gr_config.local_rollout_batch_size,
                 unique_weight,
+                validated_markets[k * per_node_q : (k + 1) * per_node_q] if validated_markets is not None else None,
             )
             for k in range(n_nodes)
         ]
