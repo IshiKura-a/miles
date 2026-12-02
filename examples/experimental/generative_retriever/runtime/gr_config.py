@@ -65,8 +65,8 @@ class GRConfig:
 
     reward_mode: RewardModeLiteral = "discrete_relevance_unique"
     step_temperatures: tuple[float, ...] = DEFAULT_STEP_TEMPERATURES
-    doc2k_mode: Doc2kMode = "relevance_guided"
-    unique_anneal_mode: UniqueAnnealMode = "none"
+    doc2k_mode: Doc2kMode = "disabled"
+    unique_anneal_mode: UniqueAnnealMode = "off"
     advantage_mode: AdvantageMode = "pos_mean_quota"
     unique_weight_start: float = DEFAULT_UNIQUE_WEIGHT
     unique_weight_end: float = 0.0

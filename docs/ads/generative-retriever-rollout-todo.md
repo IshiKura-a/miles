@@ -212,7 +212,7 @@ centered_unique   = w * (u_1(q, k) - u_ref(q))
 R_discrete        = discrete_base + centered_unique
 ```
 
-- 默认训练模式（实现于 [gpu_batch_scorer.py](../../examples/experimental/generative_retriever/reward/gpu_batch_scorer.py)）；相关性水位 `p_ref_PM(q), p_ref_SM(q)` 与增量新词水位 `u_ref(q)` 均为当前 Rollout 512 桶去重唯一词池 $\mathcal{K}_{512}(q)$ 上的等权算术平均（无需外部参考模型的输出全集分母，仅需外部已知好词集 $B_{\text{PM}}(q), B_{\text{SM}}(q)$）；默认 `--unique-anneal-mode none --unique-weight-start 0.5`（恒定 $w = 0.5$ 不退火，亦支持 `cosine`、`linear`、`off`）；`--reward-mode` 可切换。
+- 默认训练模式（实现于 [gpu_batch_scorer.py](../../examples/experimental/generative_retriever/reward/gpu_batch_scorer.py)）；相关性水位 `p_ref_PM(q), p_ref_SM(q)` 与增量新词水位 `u_ref(q)` 均为当前 Rollout 512 桶去重唯一词池 $\mathcal{K}_{512}(q)$ 上的等权算术平均（无需外部参考模型的输出全集分母，仅需外部已知好词集 $B_{\text{PM}}(q), B_{\text{SM}}(q)$）；默认 `--unique-anneal-mode off`（不加 unique bonus，$w = 0.0$；如需启用增量奖励，支持切换 `none`、`cosine`、`linear` 并由 `--unique-weight-start` 指定初始权重，默认 `0.5`）；`--reward-mode` 可切换。
 
 ### `continuous_relevance_unique`
 
@@ -226,7 +226,7 @@ R_continuous    = continuous_base + centered_unique
 ### Doc ID reward、4 层因果前缀树 Credit Assignment 与耦合 `doc2k` 更新
 
 - **Doc ID `docid2keyword` 市场过滤（`--market-filter`，不传时关闭）**：
-  对齐线上 `docid2keyword` 查表阶段的 Market 过滤行为，传入 `--market-filter` 时按每条 Query 的 `market` 对桶 $d$ 展开词集过滤为 $K_m(d)$（北美 locale 匹配 `in_na == True`，任意包含 `ALL` 或 `<LANG>-ALL` 通配码的 keyword 匹配全部 market，其余精确匹配 `markets` 集合；省略 `--market-filter` 时关闭过滤）：
+  对齐线上 `docid2keyword` 查表阶段的 Market 过滤行为，传入 `--market-filter` 时按每条 Query 的 `market` 对桶 $d$ 展开词集过滤为 $K_m(d)$（北美 locale 匹配 `in_na == True`；任意包含 `ALL` 或 `<LANG>-ALL` 通配码（如 `EN-ALL`、`ZH-ALL`）的 keyword **不看语言前缀，匹配全部 market**；其余精确匹配 `markets` 集合；省略 `--market-filter` 时关闭过滤）：
   - 当 $|K_m(d)| \ge 1$ 时，水位线 $\bar{g}_{\text{PM}}(q), \bar{g}_{\text{SM}}(q), \bar{u}_1(q)$、组内词频 $c_q(k)$ 与桶大小分母 $\sqrt{|K_m(d)|}$ 均在过滤后的本市场词集上计算；
   - 当 $|K_m(d)| = 0$（整桶词均被 `market` 过滤清空）时，赋予与 1-词零分死桶等价的负奖励 $R_{\text{docid}}(q, d) = -\big(\bar{g}_{\text{PM}}(q) + \bar{g}_{\text{SM}}(q) + w \cdot \bar{u}_1(q)\big) = -\bar{s}(q)$，避免空桶得 `0.0` 分免死。
 - **Doc ID Reward（纯几何平均分母）**：
@@ -239,7 +239,7 @@ R_continuous    = continuous_base + centered_unique
   每个 rollout step 期间，各 GPU 上的 SGLang 引擎在进程内打分后将本步候选投票追加写入本地 `/tmp/gr_doc2k_local_gpu{local_gpu}.delta.bin`；权重更新时，FSDP learner 通过 `GRStage5Policy._sync_global_doc2k_votes` 汇总全集群投票并写出 `/tmp/gr_doc2k_global_gpu{local_gpu}.pkl`，供同卡 SGLang 引擎在下一次 rollout 前就地更新内存中的 `ResidentMapping`（同一 rollout 内映射不变）：
   1. **Tail-to-Head 相关性制导同子树共投注入**：按策略真实对数概率排序划分头部（`pos_mean` / `pos_mean_quota` 下取当前 query 自然胜者数 $M_+(q)$，`causal_tree` 下回退至 `DOC2K_HEAD_RANK_CUTOFF = 64`）与尾部，将尾部同时满足 `PM >= 0.58 and SM >= 0.82` 且双头 Unique 的好词，优先路由至已命中 `PM > 0`、共享 L3 `(c0,c1,c2)` 或 L2 `(c0,c1)` 前缀且词数 `< 10`（第一梯队）或 `< 32`（第二梯队）的头部 doc ID，全集群累计被至少 `DOC2K_ADD_MIN_QUERIES = 10` 个不同 query 验证通过后注入（每 query 最多投票 `DOC2K_MAX_ADDS_PER_QUERY = 8` 个，单 doc ID 词数上限 `DOCID_MAX_KEYWORDS = 150`）；
   2. **大桶冗余死词裁剪（`DOC2K_PRUNE_FLOOR = 32` 下界与 `degree > 1` 保护）**：对词数 `> DOC2K_PRUNE_FLOOR = 32` 的肥桶 doc ID，每当全集群累计被至少 `DOC2K_PRUNE_MIN_QUERIES = 32` 个不同 query 召回时，裁剪该窗口内 0 次过 PM 阈值且非孤儿（`degree > 1`）的冗余边，且每桶至少保留 `32` 个词。
-  同时，Baseline 始终查询初始静态映射（`use_initial=True`），保证 $B(q)$ 参照系固定不变。保存 checkpoint 时（默认 `save_interval=5`），`save_doc2k_mapping` 先在本地 `/tmp` 暂存映射快照（`overlay.parquet` 与基础索引符号链接），再异步同步至 `$cosmos_data_path` 下的 `checkpoints/iter_XXXXXXX/mapping/`。通过结构化参数 `--doc2k-mode {relevance_guided,disabled}` 可切换相关性制导动态索引或完全静态索引模式。
+  同时，Baseline 始终查询初始静态映射（`use_initial=True`），保证 $B(q)$ 参照系固定不变。保存 checkpoint 时（默认 `save_interval=5`），`save_doc2k_mapping` 先在本地 `/tmp` 暂存映射快照（`overlay.parquet` 与基础索引符号链接），再异步同步至 `$cosmos_data_path` 下的 `checkpoints/iter_XXXXXXX/mapping/`。通过结构化参数 `--doc2k-mode {disabled,relevance_guided}` 切换静态索引（**当前默认 `disabled`，训练期不更新 lookup 映射**）或相关性制导动态索引模式。
 
 GRPO launcher 以 `--reward-mode` 指定训练模式，HTTP reward 请求用 `reward_mode`；
 默认 `discrete_relevance_unique`。W&B 汇报 PM/SM 原始分数、pass、threshold
@@ -555,7 +555,11 @@ mapping 版本和 relevance 模型路径；policy 同时保存 PM/SM 的 good co
 - **GCQC PM / SM 的方向不对称性**：
   - **PM（Phrase Match）** 语义为“Query 蕴含 Keyword”，因此天然允许并偏爱比 Query 更泛的上位词（`kw ⊊ q`，如 `bellefontaine movie theater -> movie theater`、`red crock pot ... -> all kitchen products`），但会严格拒杀比 Query 更具体/带额外修饰或竞品的词（`q ⊊ kw`）；
   - **SM（Smart Match）** 反而放行下位具体词、渠道词与竞品替代词（如 `all kind of cereal -> kelloggs cereal cheerios`、`suresmile -> invisalign`），但因 `0.82` 阈值对过度丢实体/丢地域的上位大词给低分。
-- **泛化词（`PM↑ / SM↓`）不自动视为 bad pattern / DSAT**：这类更泛化的 PM 合格词虽从点击（CTR）角度较难，但往往具备更深的广告主竞价覆盖、可能对 **CPC** 与竞价充分度有正向帮助（在 800 条线上 AQP 成对数据中，剔除 market-filter 失血与 L3 坍缩后，`PM Good Rate >= +5pt & SM Good Rate <= -10pt` 切片的线上 `Kw 228.1 -> 328.9`、`Listing 300.9 -> 364.7`、`Campaign 160.6 -> 188.6`、`IG1 0.733 -> 0.746` 均为正向）。后续 DSAT 挖掘应聚焦于真正的业务受损模式（跨市场过滤失血、`MKT PM` 暴跌/归零、GCQC OOD 盲区垃圾桶如 `L1=226`、以及双头语义跑偏），而非将 `PM↑ / SM↓` 直接归类为 bad pattern。
+- **泛化词（`PM↑ / SM↓`）不自动视为 bad pattern / DSAT**：这类更泛化的 PM 合格词虽从点击（CTR）角度较难，但往往具备更深的广告主竞价覆盖、可能对 **CPC** 与竞价充分度有正向帮助（在 800 条线上 AQP 成对数据中，剔除 market-filter 失血与 L3 坍缩后，`PM Good Rate >= +5pt & SM Good Rate <= -10pt` 切片的线上 `Kw 228.1 -> 328.9`、`Listing 300.9 -> 364.7`、`Campaign 160.6 -> 188.6`、`IG1 0.733 -> 0.746` 均为正向）。后续 DSAT 挖掘应聚焦于真正的业务受损模式（跨市场过滤失血、`MKT PM` 暴跌/归零、GCQC OOD 盲区垃圾桶、以及双头语义跑偏），而非将 `PM↑ / SM↓` 直接归类为 bad pattern。
+- **GCQC 打分器 OOD 假阳盲区与评测监控约定**：实测 `GCQC/GV2.1/ForArcher/Large` 对 OOD / 生僻实体 / 单词 / 含数字短 query 存在跨类目假阳盲区，会驱动长程 RL 发生“打地鼠式”定向 Reward Hacking（无过滤时钻入 `L1=226` 日语时尚，开启 `--market-filter` 封堵后同一批 query 迁移至带 `ZH-ALL` 的 `L1=92` 中文电子元器件）。该现象根因在打分器本身而非 `market-filter` 规则；离线验收应同步监控跨 query Top 高频单 DocID 异常暴涨，并将挖掘出的 OOD 假阳反馈给 GCQC 作为 Hard Negatives。
+- **正式 Flight 评测对齐与 FUSE 注意事项**：
+  - 正式选型评测以 `--market-filter` 为线上真实口径，并补充 `--docids-per-query 128` 对齐线上 beam 规模（避免仅看 `beam=64` 低估 NA 尾段边际质量与兜底能力）；
+  - AzureML FUSE 客户端存在单节点陈旧内容缓存风险（曾出现单节点读出过期的 `latest_checkpointed_iteration.txt`），正式续训与离线评测建议显式指定 `--step`（或跨节点校验）。
 
 Mapping 查询按最多 4,096 个不同 ID 分批；baseline 服务缓存 query 生成结果。
 

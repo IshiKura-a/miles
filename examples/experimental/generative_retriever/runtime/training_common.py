@@ -93,8 +93,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     num_rollout: int = _MAX_STEPS
     temperature: float = 1.0
     step_temperatures: str = "1.0"
-    doc2k_mode: Doc2kMode = "relevance_guided"
-    unique_anneal_mode: UniqueAnnealMode = "none"
+    doc2k_mode: Doc2kMode = "disabled"
+    unique_anneal_mode: UniqueAnnealMode = "off"
     advantage_mode: AdvantageMode = "pos_mean_quota"
     unique_weight_start: float = DEFAULT_UNIQUE_WEIGHT
     unique_weight_end: float = 0.0
