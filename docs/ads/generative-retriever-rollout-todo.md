@@ -488,6 +488,10 @@ checkpoint 和 manifest 记录位于 `$cosmos_data_path/local/User/zihao/online_
   - 按首次出现顺序提取全部 **10,000** 条去重非空 `query`（`en-us` `9,309` 条、`en-ca` `535` 条、`fr-ca` `144` 条、其余市场 `12` 条），入库于
     `$cosmos_data_path/local/User/zihao/online_rl/gr_offline_syn/eval_sets/prod_rl_train_test_20261121_v1_10k/`
     （`queries.jsonl` SHA-256 为 `20a74c207093d2896f148b036bf4bbfeedefb05904764d5f7a45115be65d537d`）。
+- **分层留出评测集（`prod1204`）**：
+  - 按分层抽样的 **10,000** 条去重非空 `query`（含 `S1` 至 `S6` 分层标记），入库于
+    `$cosmos_data_path/local/User/zihao/online_rl/gr_offline_syn/eval_sets/prod1204/`
+    （`queries.jsonl` SHA-256 为 `b2781e7a8771b1432bc9d5e27a64a2c3327483a63f84ff3d1884b194fc1c59d8`）。
 - Frozen baseline 与 policy checkpoint 均使用同一映射、同一 Qwen3-4B 编码器与确定性 constrained
   top-$K$ beam（默认 `--docids-per-query 64`，最高支持 `512`，且同一次评测中 Policy 与 Baseline 的 `docids_per_query` 必须严格一致）；映射展开后按 keyword 原文精确匹配、
   大小写敏感去重。
@@ -577,7 +581,8 @@ Mapping 查询按最多 4,096 个不同 ID 分批；baseline 服务缓存 query 
 - 相关研究与诊断文档已按主题分门别类归档于 `docs/ads/`：
   - [generative-retriever-index-and-oracle.md](./generative-retriever-index-and-oracle.md)：静态索引 `part25` 桶容量/市场分布、5 类桶型储量、10,000-Query `Oracle_R / Oracle_Metric` 上界与 4 层树掉出诊断；
   - [generative-retriever-system-optimization.md](./generative-retriever-system-optimization.md)：`S0`–`S4` 无损吞吐加速、HBM3 词缓存与自产自销架构验收报告；
-  - [generative-retriever-ablation-study.md](./generative-retriever-ablation-study.md)：RL 算法机制消融、15M 全量演进与 `~150` 步策略熵坍缩（Mode Collapse）分析。
+  - [generative-retriever-ablation-study.md](./generative-retriever-ablation-study.md)：RL 算法机制消融、15M 全量演进与 `~150` 步策略熵坍缩（Mode Collapse）分析；
+  - [generative-retriever-eval-benchmark.md](./generative-retriever-eval-benchmark.md)：核心四指标（`PM / SM` 的 `Good Rate` 与 `Good Density`）均值及下分位数红线对照。
 - 离线 generator 使用 `--docids-per-query 64`（默认在 GPU 0–3 上并行），
   评分服务默认在全 8 卡 GPU 0–7 上以 `--batch-size 8192` 运行，评测客户端默认
   `--batch-size 1024`；当前批评分与下一批生成流水线并行，且支持从已完成 query 断点续跑。

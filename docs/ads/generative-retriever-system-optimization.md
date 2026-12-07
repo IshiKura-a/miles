@@ -10,6 +10,7 @@
 | **静态索引与理论上界** | [generative-retriever-index-and-oracle.md](./generative-retriever-index-and-oracle.md) | `part25` 桶容量/市场分布、5 类桶型储量、10k-Query `Oracle_R / Oracle_Metric` 上界与 4 层树掉出诊断 |
 | **系统加速与显存工程** | [generative-retriever-system-optimization.md](./generative-retriever-system-optimization.md) | `S0`–`S3` 单机无损优化与 `S4-Coloc` 多机自产自销架构（`26.25×` 端到端提速与 HBM3 遥测） |
 | **RL 算法消融与收敛动力学** | [generative-retriever-ablation-study.md](./generative-retriever-ablation-study.md) | 15M 全量五代演进、`~150` 步策略熵跌破 $\ln 64$（Mode Collapse）实证，及早期正交机制消融归档 |
+| **核心四指标与下尾红线评测** | [generative-retriever-eval-benchmark.md](./generative-retriever-eval-benchmark.md) | `PM / SM` 的 `Good Rate` 与 `Good Density` 均值及下分位数红线对照 |
 
 ---
 
