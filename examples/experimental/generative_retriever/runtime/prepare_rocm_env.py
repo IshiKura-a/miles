@@ -170,6 +170,7 @@ def rocm_runtime_env(venv: Path | None = None) -> dict[str, str]:
         "MILES_HARDWARE_PLATFORM": "rocm",
         "RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO": "0",
         "RAY_ENABLE_UV_RUN_RUNTIME_ENV": "0",
+        "UV_NO_SYNC": "1",
         "NCCL_NVLS_ENABLE": "0",
     }
 
@@ -249,7 +250,8 @@ def _write_activate_script(venv: Path) -> Path:
         'export NCCL_IB_HCA=""\n'
         'export NCCL_IB_TIMEOUT="22"\n'
         'export NCCL_IB_PCI_RELAXED_ORDERING="1"\n'
-        'export NCCL_NET_GDR_LEVEL="5"\n',
+        'export NCCL_NET_GDR_LEVEL="5"\n'
+        'export UV_NO_SYNC="1"\n',
         encoding="utf-8",
     )
     script.chmod(0o755)
@@ -443,10 +445,12 @@ def _sync_remote_host(
     ])
     _run([
         "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", host,
-        f"sudo mkdir -p /usr/lib64 && sudo ln -sf /lib/x86_64-linux-gnu/libc.so /usr/lib64/libc.so "
-        f"&& sudo ln -sfn {shlex.quote(str(rocm_devel))} /opt/rocm "
+        "sudo mkdir -p /usr/lib64 "
+        "&& ([ -e /usr/lib64/libc.so ] || [ ! -e /lib/x86_64-linux-gnu/libc.so ] "
+        "|| sudo ln -sf /lib/x86_64-linux-gnu/libc.so /usr/lib64/libc.so) "
+        f"&& ([ -d /opt/rocm ] && [ ! -L /opt/rocm ] || sudo ln -sfn {shlex.quote(str(rocm_devel))} /opt/rocm) "
         f"&& source {shlex.quote(str(activate))} "
-        f"&& python -c 'import torch, aiter, sglang, sgl_kernel, miles, gin; assert torch.cuda.device_count() == 8'",
+        "&& python -c 'import torch, aiter, sglang, sgl_kernel, miles, gin; assert torch.cuda.device_count() == 8'",
     ])
 
 
@@ -457,8 +461,9 @@ def prepare(*, hosts: list[str], slm_root: Path) -> None:
     venv = _REPO / ".venv"
     uv = str(shutil.which("uv") or (Path.home() / ".local/bin/uv"))
     python = str(venv / "bin/python")
+    python_spec = "/usr/bin/python3.12" if Path("/usr/bin/python3.12").is_file() else "3.12"
     if not venv.exists():
-        _run([uv, "venv", str(venv), "--python", "/usr/bin/python3.12"])
+        _run([uv, "venv", str(venv), "--python", python_spec])
     pyvenv_cfg = venv / "pyvenv.cfg"
     if pyvenv_cfg.is_file():
         cfg_text = pyvenv_cfg.read_text(encoding="utf-8")
@@ -488,8 +493,10 @@ def prepare(*, hosts: list[str], slm_root: Path) -> None:
 
     rocm_devel = site_packages / "_rocm_sdk_devel"
     _run(["sudo", "mkdir", "-p", "/usr/lib64"])
-    _run(["sudo", "ln", "-sf", "/lib/x86_64-linux-gnu/libc.so", "/usr/lib64/libc.so"])
-    _run(["sudo", "ln", "-sfn", str(rocm_devel), "/opt/rocm"])
+    if not Path("/usr/lib64/libc.so").exists() and Path("/lib/x86_64-linux-gnu/libc.so").exists():
+        _run(["sudo", "ln", "-sf", "/lib/x86_64-linux-gnu/libc.so", "/usr/lib64/libc.so"])
+    if not Path("/opt/rocm").exists() or Path("/opt/rocm").is_symlink():
+        _run(["sudo", "ln", "-sfn", str(rocm_devel), "/opt/rocm"])
     activate = _write_activate_script(venv)
     env = _rocm_env(venv)
 
