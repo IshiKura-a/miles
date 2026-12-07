@@ -18,10 +18,11 @@
 
 1. **核心四指标与优先级**：
    - 仅聚焦四个指标：`PM Good Rate`、`PM Good Density`、`SM Good Rate`、`SM Good Density` 及其无条件全集小值侧下分位数。
-   - 指标优先级：`Good Rate` 最重要，`PM` 优先于 `SM`。
+   - **优化优先级**：**`PM Good Rate > SM Good Rate > PM Good Density > SM Good Density`**（线上 `JIMUnified` 查表上限为 `MaxKeywordCount=1000, MaxListingCount=500`，随后 DE 内 `BANG / IntelliGene` 按校准模型 `GCQCv1.1` 分数排序截断为 `NA: EEM<=30, EPM<=500, SM<=270` [非 `NA`: `30 / 150 / 150`]，其中 `ThresholdEPM` 在 `NA` 为 `0.52`、非 `NA` 为 `0.75 ~ 0.999`，`ThresholdSM` 在 `NA` 为 `0.92`、非 `NA` 为 `0.95 ~ 0.999`；因此离线 `Density > 1000` 属于溢出，纯度 `Good Rate` 与高置信词质量才是核心增益来源）。
    - 分位数定义：所有分位数均取小值侧下分位（`P99` 对应最差 `1%` 分位 `q1%`，依次观察 `q1%`、`q2%`、`q3%`、`q5%`、`q10%`、`q25%`、`q50%`）。
-2. **准入红线**：
-   - **`PM` 与 `SM`（包括 `Good Rate` 与 `Good Density`）在均值、分层及任意下分位上均不应低于 `baseline`。**
+2. **准入红线与分支规范**：
+   - **`PM` 与 `SM` 全线指标（包括 `Good Rate` 与 `Good Density`，涵盖均值、分层及任意下分位）均不允许相对 `baseline` 出现任何回退（Zero Regression）。**
+   - **消融分支隔离规范**：所有尚未经过全指标与下尾红线验证的算法、奖励或优势消融实验必须在独立的 `ablation/*` 分支上进行，严禁直接提交到 `main` 主分支；经证伪或无显著增益的消融须回滚清理。
 3. **汇报规范**：
    - 先汇报不含分位数的四指标均值总表，再披露下分位数与分层细节。
 
@@ -359,5 +360,7 @@
    - 关闭 `--market-filter` 训练的 `gen-1` 与 `gen-2` 虽在均值上拥有最高的 `PM Good Rate`（`gen-2` 最高），但在北美集 `q3% ~ q5%` 轻微跌破 `baseline`，在多市场集 `INTL` 切片则发生严重的 `Density` 尾损甚至均值倒挂（`gen-1`）。
    - 开启 `--market-filter` 训练的 `gen2-mf` 与 `gen2-mf-decoupled` 在三个评测集的全集无条件分位、均值及 `Beam=128` 各区域切片上均守住 `PM Good Rate` 与 `PM Good Density` 不低于 `baseline`；其中 `gen2-mf-decoupled` 在 `NA` 与 `gen2-mf` 持平，在 `INTL` 进一步收窄了与 `gen-2` 的 `PM Good Rate` 差距。
 2. **`SM` 下分位数跌破 `baseline` 的规律跨三集一致（按同质市场切片对齐后）**：
-   - 在全部三个评测集的 **`NA` 主流量**（`prod1204`、`prod_rl_train_test_20261121_v1_10k`、`valid_100k_10k [NA]`）上，**所有四个 RL 模型在极下尾（`q1% ~ q5%`）均一致出现 `SM Good Rate` 与 `SM Good Density` 低于 `baseline` 的现象**，尚未完全满足“任意下分位不低于 `baseline`”的严格红线。
+   - 在全部三个评测集的 **`NA` 主流量**（`prod1204`、`prod_rl_train_test_20261121_v1_10k`、`valid_100k_10k [NA]`）上，**所有四个 RL 模型在极下尾（`q1% ~ q5%`）均一致出现 `SM Good Rate` 与 `SM Good Density` 低于 `baseline` 的现象**，尚未满足“全线零回归”红线。
    - `valid_100k_10k` 全集无条件分位上 `gen2-mf` / `gen2-mf-decoupled` 未跌破 `baseline`，仅是因为 `baseline` 在占 `64.63%` 权重的 `INTL` 上存在跨市场滤空短板，拉低了混合分位基准，而非 RL 模型消除了同市场内部的 `SM` 尾部模式收窄。
+3. **`gen2-mf-decoupled` 消融结论与主分支回滚记录**：
+   - 在占商业主导的北美三组数据上，`gen2-mf-decoupled` 与 `gen2-mf` 无显著差异（`PM / SM Good Rate` 差距 `< 0.25pt`），且未能改善 `NA` 的 `SM` 下尾回归；故该两分量解耦优势消融（原提交 `dcb36c3363`）已从 `main` 主分支回滚，后续所有新算法消融统一在独立 `ablation/*` 分支开发验证。

@@ -196,6 +196,7 @@
    - **`Gen-2` 在 NA 保持显著更高的 PM 纯度与扩 Beam 边际效率**：在 `Beam=128` 下，`Gen-2` 在 NA 的 `Unique PM Density` 已基本追平 `gen2-mf`（`prod_10k` `361.8 vs 370.4`，差 `2.4%`；`valid_10k NA` `479.6 vs 495.5`，差 `3.3%`），且 `MKT PM Good Rate` 领先 **`+5.31pt ~ +5.63pt`**（Unique 词纯度高 **`+5.80pt ~ +6.18pt`**）、`Rank 65–128` 边际 PM 通过率最高（`prod_10k` `31.9% vs 27.1%`），且 `Beam=128` 将 NA 空词压至 `0–1` 条。主要原因是同为 702 步，`gen2-mf` 需消耗相当梯度预算处理 INTL 空桶惩罚 $-\bar{s}(q)$，尚未将单桶 PM 纯度压榨至 `Gen-2` 水平；
    - 在 **RPM 优先 + NA 占 ~60% RPM** 的商业优先级下，两版各有优势（先推 `Gen-2` 追求 NA 高 PM 纯度与 RPM 爆发力，或推 `gen2-mf` 追求全球/INTL 覆盖与低尾损），下一阶段可通过两阶段训练（如从 `Gen-2` 高纯度权重续训短程 `--market-filter`）兼得两者。
 2. **GCQC OOD 假阳盲区迁移实证**：`Gen-2` 训满 3 Epoch 后挖掘出 `L1=226` 日语女装盲区（`prod_10k` 命中 `7.68%`，单桶 `[226,399,663,952]` `46.4%` 被 GCQC 判 `PM>=50%`，如 `okeefes`/`cantireu`/`penner corvallis`）；`gen2-mf` 用 `--market-filter` 清零 `L1=226` 后，同一批 OOD/字母数字短词迅速迁移至带 `ZH-ALL` 的 `L1=92` 中文电子元器件（`prod_10k` 命中 `6.76%`，单桶 `[92,492,715,838]` `49.1%` 被 GCQC 判 `PM>=50%`，如 `vonoff1700`/`xpenology`/`penner corvallis`），证实根因在打分器 OOD 假阳而非过滤规则。
+3. **`gen2-mf-decoupled` 负向/持平消融归档与回滚**：针对 `--market-filter` 空桶与非空桶拆分为质量分量 + 可行性分量的两分量优势消融（`gen2-mf-decoupled`, `Step 702`），经三评测集全量核查（详见 [generative-retriever-eval-benchmark.md](./generative-retriever-eval-benchmark.md)），在北美主流量上与 `gen2-mf` 无显著差异（`PM / SM Good Rate` 差距 `< 0.25pt`），且未能消除 `NA` 下尾 `SM` 回归，因此已从 `main` 回滚（约定后续未验证算法消融均在独立 `ablation/*` 分支开展，不直接合入 `main`）。
 
 ---
 
