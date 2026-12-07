@@ -500,6 +500,74 @@ def generate_beams_tree(
 
 
 @torch.no_grad()
+def score_constrained_docid_logprobs(
+    model: Any,
+    hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor,
+    constraint: PrefixConstraint,
+    token_ids: torch.Tensor,
+    *,
+    query_chunk_size: int = 32,
+) -> torch.Tensor:
+    """Compute exact teacher-forced constrained token log-probabilities ``[B, G, C]``."""
+    if token_ids.ndim != 3:
+        raise ValueError(f"Expected 3D token_ids [B, G, C], got shape {tuple(token_ids.shape)}")
+    total_queries, group_size, code_num = token_ids.shape
+    if total_queries != hidden_states.shape[0] or total_queries != attention_mask.shape[0]:
+        raise ValueError("token_ids, hidden_states, and attention_mask must share batch dimension B")
+    if total_queries == 0:
+        return torch.empty((0, group_size, code_num), dtype=torch.float32, device=hidden_states.device)
+    device = hidden_states.device
+    grouped_xattn = has_grouped_cross_attention(model.decoder)
+    chunks: list[torch.Tensor] = []
+
+    for q_start in range(0, total_queries, query_chunk_size):
+        q_end = min(q_start + query_chunk_size, total_queries)
+        hs_chunk = hidden_states[q_start:q_end]
+        mask_chunk = attention_mask[q_start:q_end]
+        b_chunk = hs_chunk.shape[0]
+        n_rows = b_chunk * group_size
+        responses = token_ids[q_start:q_end].reshape(n_rows, code_num).long()
+        dec_in = torch.cat(
+            (torch.zeros((n_rows, 1), dtype=torch.long, device=device), responses[:, :-1]),
+            dim=-1,
+        )
+        projected = model.docEnc2decoder(hs_chunk)
+        rep_proj = projected if (grouped_xattn or group_size == 1) else projected.repeat_interleave(group_size, dim=0)
+        rep_mask = mask_chunk if (grouped_xattn or group_size == 1) else mask_chunk.repeat_interleave(group_size, dim=0)
+        dec_out = model.decoder(
+            input_ids=dec_in,
+            encoder_hidden_states=rep_proj,
+            encoder_attention_mask=rep_mask,
+            use_cache=False,
+            return_dict=True,
+        )
+        logits = model.lm_head(dec_out.last_hidden_state).float()
+        vocab_size = logits.shape[-1]
+        if isinstance(constraint, SortedU32Constraint) and code_num == 4:
+            allowed = constraint.build_response_mask(responses, vocab_size)
+        else:
+            allowed = torch.zeros((n_rows, code_num, vocab_size), dtype=torch.bool, device=device)
+            prefix_cache: dict[tuple[int, ...], list[int]] = {}
+            for step in range(code_num):
+                allowed[:, step, :] = build_step_constraint_mask(
+                    constraint,
+                    dec_in[:, : step + 1],
+                    vocab_size,
+                    prefix_cache,
+                    device,
+                )
+        step_lps = F.log_softmax(logits.masked_fill(~allowed, -1.0e9), dim=-1)
+        chosen_lps = step_lps.gather(-1, responses.unsqueeze(-1)).squeeze(-1)
+        chunks.append(chosen_lps.reshape(b_chunk, group_size, code_num))
+
+    out = torch.cat(chunks, dim=0)
+    if not torch.isfinite(out).all():
+        raise RuntimeError("Constrained reference teacher-forcing produced non-finite logprobs")
+    return out
+
+
+@torch.no_grad()
 def generate_beams(
     model: Any,
     hidden_states: torch.Tensor,

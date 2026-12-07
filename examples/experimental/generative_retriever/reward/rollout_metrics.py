@@ -17,6 +17,7 @@ from examples.experimental.generative_retriever.reward.relevance_reward import (
 from examples.experimental.generative_retriever.runtime.gr_config import (
     AdvantageMode,
     GRConfig,
+    WatermarkMode,
 )
 from miles.utils.metric_utils import compute_rollout_step
 from miles.utils.tracking_utils import tracking
@@ -125,6 +126,7 @@ def compute_pos_mean_advantages(
     token_logprobs_3d: torch.Tensor | None = None,
     *,
     adaptive_quota: bool = False,
+    require_positive_winner: bool = False,
 ) -> torch.Tensor:
     """Compute beam-agnostic positive-mean zero-sum unit-RMS trajectory advantages ``[B, G, C]``."""
     rw = raw_rewards_2d.to(torch.float32)
@@ -137,7 +139,8 @@ def compute_pos_mean_advantages(
     pos_count = pos_mask.sum(dim=1, keepdim=True).clamp_min(1)
     pos_mean = torch.where(pos_mask, rw, 0.0).sum(dim=1, keepdim=True) / pos_count
     has_strict_above_pos_mean = (rw > (pos_mean + 1.0e-12)).any(dim=1, keepdim=True)
-    thresh = torch.where(has_strict_above_pos_mean, pos_mean, grp_mean)
+    fallback_thresh = torch.zeros_like(pos_mean) if require_positive_winner else grp_mean
+    thresh = torch.where(has_strict_above_pos_mean, pos_mean, fallback_thresh)
     adv_1d = torch.where(has_var, (rw - thresh) / (std + 1.0e-6), torch.zeros_like(rw))
 
     above_mask = adv_1d > 0.0
@@ -154,6 +157,8 @@ def compute_pos_mean_advantages(
     pos_sum = pos_part.sum(dim=1, keepdim=True)
     neg_sum = torch.where(~above_mask, -adv_1d, 0.0).sum(dim=1, keepdim=True)
     active = has_var & (pos_sum > 1.0e-6) & (neg_sum > 1.0e-6)
+    if require_positive_winner:
+        active = active & pos_mask.any(dim=1, keepdim=True)
     balanced = torch.where(above_mask, pos_part, adv_1d * (pos_sum / neg_sum.clamp_min(1.0e-6)))
     rms = balanced.square().mean(dim=1, keepdim=True).sqrt().clamp_min(1.0e-6)
     out_1d = torch.where(active, balanced / rms, torch.zeros_like(adv_1d))
@@ -168,19 +173,28 @@ def build_rollout_advantages_3d(
     advantage_mode: AdvantageMode,
     rewards_norm: bool,
     grpo_std_norm: bool,
+    watermark_mode: WatermarkMode = "rollout",
 ) -> tuple[torch.Tensor, np.ndarray]:
     """Compute ``(advantages_3d, summary_credit_2d)`` for one rollout shard."""
+    req_pos = watermark_mode == "base_ratchet"
     if advantage_mode == "pos_mean_quota":
         return (
             compute_pos_mean_advantages(
                 torch.from_numpy(raw_f64),
                 torch.from_numpy(lp_f32),
                 adaptive_quota=True,
+                require_positive_winner=req_pos,
             ),
             raw_f64,
         )
     if advantage_mode == "pos_mean":
-        return compute_pos_mean_advantages(torch.from_numpy(raw_f64)), raw_f64
+        return (
+            compute_pos_mean_advantages(
+                torch.from_numpy(raw_f64),
+                require_positive_winner=req_pos,
+            ),
+            raw_f64,
+        )
     if advantage_mode == "causal_tree":
         causal_3d = compute_causal_tree_credit_3d(u32_mat, raw_f64)
         cred_f64 = causal_3d[:, :, 0].astype(np.float64)
@@ -327,7 +341,8 @@ def convert_gr_samples_to_train_data(args: Any, samples: list[Any]) -> dict[str,
         raise ValueError("GR sample conversion requires precomputed causal returns and raw rewards on regular groups")
     grpo_std = args.advantage_estimator in ["grpo", "gspo"] and bool(args.grpo_std_normalization)
     if n > 0:
-        mode = GRConfig.from_env().advantage_mode
+        gr_cfg = GRConfig.from_env()
+        mode = gr_cfg.advantage_mode
         if mode in {"pos_mean", "pos_mean_quota"}:
             lp_np = np.asarray([s.rollout_log_probs for s in samples], dtype=np.float32).reshape(-1, g_size, RQ_CODE_NUM)
             raw_2d = np.asarray(raw_rewards, dtype=np.float64).reshape(-1, g_size)
@@ -339,6 +354,7 @@ def convert_gr_samples_to_train_data(args: Any, samples: list[Any]) -> dict[str,
                 advantage_mode=mode,
                 rewards_norm=bool(args.rewards_normalization),
                 grpo_std_norm=grpo_std,
+                watermark_mode=gr_cfg.watermark_mode,
             )
         elif mode == "causal_tree":
             r_3d = torch.from_numpy(causal_2d).view(-1, g_size, RQ_CODE_NUM)

@@ -358,7 +358,10 @@ async def generate_group_samples(
         market=sample_mkt,
     )
     raw_np = output.get("embedding_np")
-    expected_in_process = expected_in_process_embedding_width(group_size)
+    expected_in_process = expected_in_process_embedding_width(
+        group_size,
+        include_ref_logprobs=gr_cfg.has_ref_kl,
+    )
     if not evaluation and raw_np is not None and raw_np.size == expected_in_process:
         rollout_id = int(first.group_index or 0) // max(1, int(args.rollout_batch_size))
         unique_weight = gr_cfg.resolve_unique_weight(rollout_id, int(args.num_rollout or 1))

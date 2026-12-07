@@ -26,7 +26,7 @@ from examples.experimental.generative_retriever.reward.in_process_protocol impor
     extract_query_from_decoded_prompt,
     pack_group_tokens_flat,
     partition_conflict_free_waves,
-    unpack_in_process_embedding,
+    unpack_in_process_embedding_with_ref,
     write_rollout_market_sideband,
 )
 from examples.experimental.generative_retriever.reward.relevance_reward import (
@@ -38,7 +38,11 @@ from examples.experimental.generative_retriever.reward.rollout_metrics import (
     build_rollout_advantages_3d,
     summarize_rollout_prob_concentration,
 )
-from examples.experimental.generative_retriever.runtime.gr_config import AdvantageMode, GRConfig
+from examples.experimental.generative_retriever.runtime.gr_config import (
+    AdvantageMode,
+    GRConfig,
+    WatermarkMode,
+)
 from miles.rollout.base_types import (
     BaseRolloutFn,
     RolloutFnConstructorInput,
@@ -114,15 +118,19 @@ def build_local_gpu_shard(
     rewards_norm: bool,
     grpo_std_norm: bool,
     advantage_mode: AdvantageMode = "pos_mean_quota",
+    watermark_mode: WatermarkMode = "rollout",
+    include_ref_logprobs: bool = False,
 ) -> tuple[Box, dict[str, Any]]:
     """Convert raw SGLang embeddings for one local GPU into a zero-copy compact DP shard + summary."""
     num_q = len(prompt_ids_list)
     n_samples = num_q * group_size
-    tok_i32, lp_f32, u32_mat, raw_f64, metrics_2d = unpack_in_process_embedding(
+    tok_i32, lp_f32, ref_lp_f32, u32_mat, raw_f64, metrics_2d = unpack_in_process_embedding_with_ref(
         out_mat,
         group_size,
         unique_weight,
     )
+    if include_ref_logprobs and ref_lp_f32 is None:
+        raise RuntimeError("Missing ref_token_logprobs in rollout payload when ref_kl_coef > 0")
 
     s_u32 = np.sort(u32_mat, axis=1)
     distinct_sum = float(np.sum(1.0 + np.sum(s_u32[:, 1:] != s_u32[:, :-1], axis=1).astype(np.float64)))
@@ -135,6 +143,7 @@ def build_local_gpu_shard(
         advantage_mode=advantage_mode,
         rewards_norm=rewards_norm,
         grpo_std_norm=grpo_std_norm,
+        watermark_mode=watermark_mode,
     )
     rewards_tensor = norm_3d.reshape(n_samples, RQ_CODE_NUM).contiguous()
 
@@ -162,6 +171,13 @@ def build_local_gpu_shard(
         "base_sample_idx": int(base_sample_idx),
         "response_length": RQ_CODE_NUM,
     }
+    ref_seq_kl_sum: float | None = None
+    ref_seq_k2_sum: float | None = None
+    if ref_lp_f32 is not None:
+        shard["ref_log_probs_2d"] = np.ascontiguousarray(ref_lp_f32.reshape(n_samples, RQ_CODE_NUM), dtype=np.float32)
+        diff_f64 = (lp_f32 - ref_lp_f32).astype(np.float64)
+        ref_seq_kl_sum = float(np.sum(diff_f64))
+        ref_seq_k2_sum = float(0.5 * np.sum(diff_f64 * diff_f64))
     summary = {
         "num_q": num_q,
         "n_samples": n_samples,
@@ -181,6 +197,8 @@ def build_local_gpu_shard(
         "all_one_cnt": int(np.sum(raw_zero_mask & (np.round(raw_f64[:, 0], 1) == 1.0))),
         "metrics_sum": np.sum(metrics_2d, axis=0),
         "metrics_last": metrics_2d[-1].copy() if num_q > 0 else np.zeros(len(IN_PROCESS_METRIC_KEYS), dtype=np.float64),
+        "ref_seq_kl_sum": ref_seq_kl_sum,
+        "ref_seq_k2_sum": ref_seq_k2_sum,
     }
     return Box(ray.put(shard)), summary
 
@@ -238,6 +256,13 @@ def aggregate_cluster_rollout_metrics(
     extra["rollout/generative_retriever/sampled512_prob_mass"] = sum(
         float(s["samp_mass_sum"]) for s in summaries
     ) / float(total_q)
+    if all(s.get("ref_seq_kl_sum") is not None for s in summaries):
+        extra["rollout/generative_retriever/ref_seq_kl_mean"] = sum(
+            float(s["ref_seq_kl_sum"]) for s in summaries
+        ) / float(total_samples)
+        extra["rollout/generative_retriever/ref_seq_k2_mean"] = sum(
+            float(s["ref_seq_k2_sum"]) for s in summaries
+        ) / float(total_samples)
     total_resp_tokens = float(total_samples * RQ_CODE_NUM)
     safe_time = max(1e-6, rollout_time)
     return {
@@ -300,6 +325,8 @@ class _NodeColocRolloutWorker:
         rewards_norm: bool,
         grpo_std_norm: bool,
         advantage_mode: AdvantageMode = "pos_mean_quota",
+        watermark_mode: WatermarkMode = "rollout",
+        include_ref_logprobs: bool = False,
     ) -> None:
         self.local_urls = list(local_urls)
         self.gpus_per_node = len(self.local_urls)
@@ -308,6 +335,8 @@ class _NodeColocRolloutWorker:
         self.rewards_norm = rewards_norm
         self.grpo_std_norm = grpo_std_norm
         self.advantage_mode: AdvantageMode = advantage_mode
+        self.watermark_mode: WatermarkMode = watermark_mode
+        self.include_ref_logprobs: bool = include_ref_logprobs
         self.tokenizer = AutoTokenizer.from_pretrained(hf_checkpoint, trust_remote_code=True)
         self.pad_tok_id = int(self.tokenizer.pad_token_id)
         sentinel = "__GR_QUERY_PLACEHOLDER__"
@@ -415,6 +444,8 @@ class _NodeColocRolloutWorker:
                 rewards_norm=self.rewards_norm,
                 grpo_std_norm=self.grpo_std_norm,
                 advantage_mode=self.advantage_mode,
+                watermark_mode=self.watermark_mode,
+                include_ref_logprobs=self.include_ref_logprobs,
             ),
         )
 
@@ -439,7 +470,10 @@ class _NodeColocRolloutWorker:
         if n_total % self.gpus_per_node != 0:
             raise ValueError(f"Node query count {n_total} must be divisible by {self.gpus_per_node}")
         per_gpu = n_total // self.gpus_per_node
-        expected_width = expected_in_process_embedding_width(self.group_size)
+        expected_width = expected_in_process_embedding_width(
+            self.group_size,
+            include_ref_logprobs=self.include_ref_logprobs,
+        )
         gpu_ids = self._ensure_local_gpu_ids() if use_markets else [None] * self.gpus_per_node
 
         connector = aiohttp.TCPConnector(limit=0, limit_per_host=0, keepalive_timeout=600)
@@ -510,6 +544,8 @@ class GRLocalColocatedRolloutFn(BaseRolloutFn):
                 rewards_norm=bool(self.args.rewards_normalization),
                 grpo_std_norm=grpo_std,
                 advantage_mode=self.gr_config.advantage_mode,
+                watermark_mode=self.gr_config.watermark_mode,
+                include_ref_logprobs=self.gr_config.has_ref_kl,
             )
             for host_ip, urls in worker_groups
         ]

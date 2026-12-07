@@ -124,7 +124,7 @@ def _build_single_node_train_args(
             label_key=prompt_data.label_key,
             metadata_key=prompt_data.metadata_key,
         ),
-        build_optimizer_args(args.lr) + build_algorithm_args(),
+        build_optimizer_args(args.lr) + build_algorithm_args(ref_kl_coef=args.ref_kl_coef),
         [
             "--colocate",
             "--no-offload-train",

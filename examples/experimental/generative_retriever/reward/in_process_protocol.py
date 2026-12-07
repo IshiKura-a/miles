@@ -21,7 +21,9 @@ PROMPT_QUERY_PREFIX = 'Given the user Query: "'
 PROMPT_QUERY_SUFFIX = '", summarize it in one token:'
 
 # Per-beam wire columns: [tok0, tok1, tok2, tok3, lp0, lp1, lp2, lp3, base_docid_val, unit_ub_docid_val]
+# Optional +4 columns when ref_kl_coef > 0: [..., ref_lp0, ref_lp1, ref_lp2, ref_lp3]
 IN_PROCESS_BEAM_COLS = 10
+IN_PROCESS_BEAM_COLS_WITH_REF = 14
 
 IN_PROCESS_METRIC_KEYS: tuple[str, ...] = (
     "pm_score",
@@ -67,8 +69,13 @@ IN_PROCESS_METRIC_KEYS: tuple[str, ...] = (
 )
 
 
-def expected_in_process_embedding_width(group_size: int) -> int:
-    return group_size * IN_PROCESS_BEAM_COLS + len(IN_PROCESS_METRIC_KEYS)
+def expected_in_process_embedding_width(
+    group_size: int,
+    *,
+    include_ref_logprobs: bool = False,
+) -> int:
+    beam_cols = IN_PROCESS_BEAM_COLS_WITH_REF if include_ref_logprobs else IN_PROCESS_BEAM_COLS
+    return group_size * beam_cols + len(IN_PROCESS_METRIC_KEYS)
 
 
 def resolve_physical_gpu_id(device: torch.device | None = None) -> int:
@@ -111,35 +118,54 @@ def pack_in_process_embedding(
     base_docid_mat: np.ndarray,
     unit_ub_docid_mat: np.ndarray,
     metrics_mat: np.ndarray,
+    ref_token_logprobs: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Pack rollout tokens, logprobs, linear reward components, and summary metrics into ``[B, G*10+40]``."""
+    """Pack rollout tokens, logprobs, linear reward components, optional ref logprobs, and metrics."""
     device = token_ids.device
     base_t = torch.from_numpy(base_docid_mat).to(device=device, dtype=torch.float32).unsqueeze(-1)
     unit_ub_t = torch.from_numpy(unit_ub_docid_mat).to(device=device, dtype=torch.float32).unsqueeze(-1)
-    core = torch.cat((token_ids.float(), token_logprobs.float(), base_t, unit_ub_t), dim=-1).flatten(1)
+    parts = [token_ids.float(), token_logprobs.float(), base_t, unit_ub_t]
+    if ref_token_logprobs is not None:
+        parts.append(ref_token_logprobs.to(device=device, dtype=torch.float32))
+    core = torch.cat(parts, dim=-1).flatten(1)
     metrics_t = torch.from_numpy(metrics_mat).to(device=device, dtype=torch.float32)
     return torch.cat((core, metrics_t), dim=-1)
 
 
-def unpack_in_process_embedding(
+def unpack_in_process_embedding_with_ref(
     out_mat: np.ndarray,
     group_size: int,
     unique_weight: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Unpack ``[B, G*10+40]`` (or ``[G*10+40]``) and apply exact linear ``unique_weight`` scaling.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, np.ndarray]:
+    """Unpack wire matrix with or without ``ref_token_logprobs`` and apply linear ``unique_weight`` scaling.
 
-    Returns ``(tok_i32, lp_f32, u32_mat, raw_rewards_f64, scaled_metrics_f64)``.
+    Returns ``(tok_i32, lp_f32, ref_lp_f32, u32_mat, raw_rewards_f64, scaled_metrics_f64)``.
     """
     squeeze_batch = out_mat.ndim == 1
     mat_2d = out_mat[None, :] if squeeze_batch else out_mat
-    num_q = mat_2d.shape[0]
-    core_cols = group_size * IN_PROCESS_BEAM_COLS
-    core = mat_2d[:, :core_cols].reshape(num_q, group_size, IN_PROCESS_BEAM_COLS)
+    num_q, total_width = mat_2d.shape
+    w_no_ref = expected_in_process_embedding_width(group_size, include_ref_logprobs=False)
+    w_with_ref = expected_in_process_embedding_width(group_size, include_ref_logprobs=True)
+    if total_width == w_no_ref:
+        beam_cols = IN_PROCESS_BEAM_COLS
+        has_ref = False
+    elif total_width == w_with_ref:
+        beam_cols = IN_PROCESS_BEAM_COLS_WITH_REF
+        has_ref = True
+    else:
+        raise ValueError(
+            f"Unexpected in-process embedding width {total_width} for group_size={group_size} "
+            f"(expected {w_no_ref} or {w_with_ref})"
+        )
+
+    core_cols = group_size * beam_cols
+    core = mat_2d[:, :core_cols].reshape(num_q, group_size, beam_cols)
 
     tok_i32 = core[:, :, :4].astype(np.int32)
     lp_f32 = np.ascontiguousarray(core[:, :, 4:8], dtype=np.float32)
     base_f64 = core[:, :, 8].astype(np.float64)
     unit_ub_f64 = core[:, :, 9].astype(np.float64)
+    ref_lp_f32 = np.ascontiguousarray(core[:, :, 10:14], dtype=np.float32) if has_ref else None
     raw_f64 = base_f64 + float(unique_weight) * unit_ub_f64
     u32_mat = pack_docids_u32_from_tokens(tok_i32)
 
@@ -155,7 +181,28 @@ def unpack_in_process_embedding(
     metrics_f64[:, 25] = actual_mean_rew
 
     if squeeze_batch:
-        return tok_i32[0], lp_f32[0], u32_mat[0], raw_f64[0], metrics_f64[0]
+        return (
+            tok_i32[0],
+            lp_f32[0],
+            None if ref_lp_f32 is None else ref_lp_f32[0],
+            u32_mat[0],
+            raw_f64[0],
+            metrics_f64[0],
+        )
+    return tok_i32, lp_f32, ref_lp_f32, u32_mat, raw_f64, metrics_f64
+
+
+def unpack_in_process_embedding(
+    out_mat: np.ndarray,
+    group_size: int,
+    unique_weight: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Unpack wire matrix and return ``(tok_i32, lp_f32, u32_mat, raw_rewards_f64, scaled_metrics_f64)``."""
+    tok_i32, lp_f32, _, u32_mat, raw_f64, metrics_f64 = unpack_in_process_embedding_with_ref(
+        out_mat,
+        group_size,
+        unique_weight,
+    )
     return tok_i32, lp_f32, u32_mat, raw_f64, metrics_f64
 
 

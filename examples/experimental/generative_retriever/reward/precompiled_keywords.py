@@ -44,6 +44,9 @@ class BaselineKidSets:
     pm: frozenset[int]
     sm: frozenset[int]
     total_unique_kids: int = 0
+    mean_nonempty_bucket_len: float = 1.0
+    norm_pm_sum: float = 0.0
+    norm_sm_sum: float = 0.0
 
 
 class PackedPairScorer(Protocol):

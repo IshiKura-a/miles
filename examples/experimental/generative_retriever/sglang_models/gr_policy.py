@@ -24,6 +24,7 @@ from examples.experimental.generative_retriever.model.constrained_decode import 
     generate_beams,
     generate_samples,
     load_constraint,
+    score_constrained_docid_logprobs,
 )
 from examples.experimental.generative_retriever.reward.gpu_batch_scorer import (
     score_batch_gpu_vectorized,
@@ -283,10 +284,15 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
         assert self._pair_scorer is not None and self._mapping_engine is not None
         device = token_ids.device
         batch_size = len(queries)
+        include_ref_lp = self.runtime_cfg.has_ref_kl
+        packed_width = expected_in_process_embedding_width(
+            self.num_return_sequences,
+            include_ref_logprobs=include_ref_lp,
+        )
         valid_rows = [idx for idx, q in enumerate(queries) if q is not None]
         if not valid_rows:
             return torch.zeros(
-                (batch_size, expected_in_process_embedding_width(self.num_return_sequences)),
+                (batch_size, packed_width),
                 dtype=torch.float32,
                 device=device,
             )
@@ -328,6 +334,20 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
             for pos, bkey in enumerate(missing_base_keys):
                 base_u32_by_q[bkey] = base_u32_mat[pos]
 
+        ref_token_logprobs: torch.Tensor | None = None
+        if include_ref_lp:
+            if baseline_hidden_states is None:
+                raise RuntimeError("baseline_hidden_states is required when ref_kl_coef > 0")
+            ref_token_logprobs = torch.zeros_like(token_logprobs, dtype=torch.float32)
+            valid_idx_t = torch.tensor(valid_rows, dtype=torch.long, device=device)
+            ref_token_logprobs[valid_idx_t] = score_constrained_docid_logprobs(
+                self._baseline_generation_model,
+                baseline_hidden_states.index_select(0, valid_idx_t),
+                attention_mask.index_select(0, valid_idx_t),
+                self.constraint,
+                token_ids.index_select(0, valid_idx_t),
+            )
+
         base_mat, unit_ub_mat, metrics_mat, vote_delta = score_batch_gpu_vectorized(
             scorer=self._pair_scorer,
             mapping_engine=self._mapping_engine,
@@ -351,6 +371,7 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
             base_docid_mat=base_mat,
             unit_ub_docid_mat=unit_ub_mat,
             metrics_mat=metrics_mat,
+            ref_token_logprobs=ref_token_logprobs,
         )
         if device.type == "cuda" and (
             torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device) > 2 * 2**30
@@ -444,7 +465,10 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
                 b_param.data.copy_(p_param.data)
             self._baseline_initialized = True
         packed_width = (
-            expected_in_process_embedding_width(self.num_return_sequences)
+            expected_in_process_embedding_width(
+                self.num_return_sequences,
+                include_ref_logprobs=self.runtime_cfg.has_ref_kl,
+            )
             if use_in_process_reward
             else self.num_return_sequences * self.docid_size * 3
         )
@@ -462,7 +486,7 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
                     hidden_states.new_zeros((forward_batch.batch_size, packed_width), dtype=torch.float32)
                 )
             markets = self._resolve_batch_markets(queries, hidden_states.device)
-            need_baseline_hs = any(
+            need_baseline_hs = self.runtime_cfg.has_ref_kl or any(
                 q is not None
                 and self._baseline_kid_cache.get(
                     baseline_cache_key(q, None if markets is None else markets[idx])

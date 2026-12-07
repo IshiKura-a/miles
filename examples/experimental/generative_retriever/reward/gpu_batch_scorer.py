@@ -30,7 +30,10 @@ from examples.experimental.generative_retriever.reward.relevance_reward import (
     PM_THRESHOLD,
     SM_THRESHOLD,
 )
-from examples.experimental.generative_retriever.runtime.gr_config import GRConfig
+from examples.experimental.generative_retriever.runtime.gr_config import (
+    DocidDenomMode,
+    GRConfig,
+)
 from examples.experimental.generative_retriever.services.lru_cache import LRUCache
 from examples.experimental.generative_retriever.services.mapping_service import ResidentMapping
 
@@ -46,8 +49,22 @@ def gpu_not_in_sorted(keys_i64: torch.Tensor, sorted_set_i64: torch.Tensor) -> t
     return (pos >= n_set) | (sorted_set_i64[clamped] != keys_i64)
 
 
-def docid_denominator_gpu(lens_f64: torch.Tensor) -> torch.Tensor:
-    return torch.sqrt(lens_f64.clamp_min(1.0))
+def docid_denominator_gpu(
+    lens_f64: torch.Tensor,
+    *,
+    denom_mode: DocidDenomMode = "sqrt",
+    base_mean_len_per_sample: torch.Tensor | None = None,
+) -> torch.Tensor:
+    clamped = lens_f64.clamp_min(1.0)
+    if denom_mode == "sqrt":
+        return torch.sqrt(clamped)
+    if denom_mode == "sat_base":
+        if base_mean_len_per_sample is None:
+            raise ValueError("base_mean_len_per_sample is required when denom_mode='sat_base'")
+        kappa = base_mean_len_per_sample.to(dtype=torch.float64, device=lens_f64.device).clamp_min(1.0)
+        excess = (lens_f64 - 1.0).clamp_min(0.0)
+        return torch.sqrt(clamped * (1.0 + excess / kappa))
+    raise ValueError(f"Unsupported docid_denom_mode: {denom_mode!r}")
 
 
 def pack_vk_sorted(sets_per_v: list[frozenset[int]], device: torch.device) -> torch.Tensor:
@@ -66,6 +83,7 @@ def pack_vk_sorted(sets_per_v: list[frozenset[int]], device: torch.device) -> to
 def _populate_missing_baselines(
     *,
     miss_q_list: list[str],
+    base_lens_2d_np: np.ndarray,
     base_edge_m_np: np.ndarray,
     base_edge_kid_np: np.ndarray,
     pm_sm_gpu: torch.Tensor,
@@ -74,16 +92,43 @@ def _populate_missing_baselines(
 ) -> None:
     if not miss_q_list:
         return
-    base_pm_ok_np = (pm_sm_gpu[inv_base_gpu, 0] >= PM_THRESHOLD).detach().cpu().numpy()
-    base_sm_ok_np = (pm_sm_gpu[inv_base_gpu, 1] >= SM_THRESHOLD).detach().cpu().numpy()
+    base_scores_np = pm_sm_gpu[inv_base_gpu].to(torch.float32).detach().cpu().numpy()
+    base_pm_np = base_scores_np[:, 0]
+    base_sm_np = base_scores_np[:, 1]
+    base_pm_ok_np = base_pm_np >= PM_THRESHOLD
+    base_sm_ok_np = base_sm_np >= SM_THRESHOLD
     m_bounds = np.searchsorted(base_edge_m_np, np.arange(len(miss_q_list) + 1))
     for m_idx, q_str in enumerate(miss_q_list):
         st, ed = int(m_bounds[m_idx]), int(m_bounds[m_idx + 1])
         kids_sl = base_edge_kid_np[st:ed]
         full_pm = frozenset(int(x) for x in kids_sl[base_pm_ok_np[st:ed]].tolist())
         full_sm = frozenset(int(x) for x in kids_sl[base_sm_ok_np[st:ed]].tolist())
-        total_u = int(np.unique(kids_sl).size)
-        baseline_kid_cache.put(q_str, BaselineKidSets(pm=full_pm, sm=full_sm, total_unique_kids=total_u))
+        u_kids, u_idx = np.unique(kids_sl, return_index=True)
+        total_u = int(u_kids.size)
+        norm_pm_sum = (
+            float(np.sum(np.clip(base_pm_np[st:ed][u_idx] * (1.0 / PM_THRESHOLD), 0.0, 1.0)))
+            if total_u > 0
+            else 0.0
+        )
+        norm_sm_sum = (
+            float(np.sum(np.clip(base_sm_np[st:ed][u_idx] * (1.0 / SM_THRESHOLD), 0.0, 1.0)))
+            if total_u > 0
+            else 0.0
+        )
+        row_lens = base_lens_2d_np[m_idx]
+        ne_lens = row_lens[row_lens > 0]
+        mean_ne_len = float(np.mean(ne_lens)) if ne_lens.size > 0 else 1.0
+        baseline_kid_cache.put(
+            q_str,
+            BaselineKidSets(
+                pm=full_pm,
+                sm=full_sm,
+                total_unique_kids=total_u,
+                mean_nonempty_bucket_len=mean_ne_len,
+                norm_pm_sum=norm_pm_sum,
+                norm_sm_sum=norm_sm_sum,
+            ),
+        )
 
 
 def compute_dinkelbach_watermarks_gpu(
@@ -124,6 +169,9 @@ def _reduce_edge_metrics_gpu(
     pm_sm_pol: torch.Tensor,
     sorted_bpm_gpu: torch.Tensor,
     sorted_bsm_gpu: torch.Tensor,
+    base_p_pm_gpu: torch.Tensor,
+    base_p_sm_gpu: torch.Tensor,
+    base_mean_len_gpu: torch.Tensor,
     gr_config: GRConfig,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor]:
     device = pol_lens_gpu.device
@@ -167,7 +215,7 @@ def _reduce_edge_metrics_gpu(
     base_raw = cont_b if is_cont else disc_b
     centered_ub = unit_ub
     if e_pol > 0:
-        p_ref_pm, p_ref_sm, u_ref = compute_dinkelbach_watermarks_gpu(
+        p_roll_pm, p_roll_sm, u_ref = compute_dinkelbach_watermarks_gpu(
             num_queries=n_valid,
             edge_query_idx=pol_edge_v_gpu,
             inv_freq=inv_freq,
@@ -175,11 +223,22 @@ def _reduce_edge_metrics_gpu(
             sm_rel=sm_rel,
             unit_ub=unit_ub,
         )
+        if gr_config.watermark_mode == "base_ratchet":
+            p_ref_pm = torch.maximum(base_p_pm_gpu, p_roll_pm)
+            p_ref_sm = torch.maximum(base_p_sm_gpu, p_roll_sm)
+        else:
+            p_ref_pm = p_roll_pm
+            p_ref_sm = p_roll_sm
         base_raw = base_raw - (p_ref_pm + p_ref_sm)[pol_edge_v_gpu]
         centered_ub = unit_ub - u_ref[pol_edge_v_gpu]
     else:
         zeros_q = torch.zeros(n_valid, dtype=torch.float64, device=device)
-        p_ref_pm = p_ref_sm = u_ref = zeros_q
+        if gr_config.watermark_mode == "base_ratchet":
+            p_ref_pm = base_p_pm_gpu
+            p_ref_sm = base_p_sm_gpu
+        else:
+            p_ref_pm = p_ref_sm = zeros_q
+        u_ref = zeros_q
     base_rew = base_raw * inv_freq
     unit_ub_rew = centered_ub * inv_freq
 
@@ -229,7 +288,16 @@ def _reduce_edge_metrics_gpu(
             sample_sums[empty_mask_1d, 16] = -(p_ref_pm + p_ref_sm)[empty_v]
             sample_sums[empty_mask_1d, 26] = -u_ref[empty_v]
 
-    denom_f64 = docid_denominator_gpu(pol_lens_gpu.to(torch.float64))
+    base_mean_per_sample = (
+        base_mean_len_gpu.repeat_interleave(group_size)
+        if gr_config.docid_denom_mode == "sat_base"
+        else None
+    )
+    denom_f64 = docid_denominator_gpu(
+        pol_lens_gpu.to(torch.float64),
+        denom_mode=gr_config.docid_denom_mode,
+        base_mean_len_per_sample=base_mean_per_sample,
+    )
     base_docid_np = (sample_sums[:, 16] / denom_f64).view(n_valid, group_size).detach().cpu().numpy().astype(np.float32)
     unit_ub_docid_np = (sample_sums[:, 26] / denom_f64).view(n_valid, group_size).detach().cpu().numpy().astype(np.float32)
     sample_has_pm_np = (sample_sums[:, 2] > 0.0).view(n_valid, group_size).detach().cpu().numpy()
@@ -348,7 +416,19 @@ def _lookup_policy_and_baseline_edges(
     miss_entries: list[tuple[str, str, str | None, np.ndarray]],
     group_size: int,
     device: torch.device,
-) -> tuple[np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor, list[str], np.ndarray, np.ndarray, torch.Tensor, torch.Tensor, int]:
+) -> tuple[
+    np.ndarray,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    list[str],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    torch.Tensor,
+    torch.Tensor,
+    int,
+]:
     v_quidx_gpu = torch.as_tensor([q_to_uidx[q] for q in valid_queries], dtype=torch.int64, device=device)
     pol_lens_np, pol_edge_s_np, pol_edge_kid_np = mapping_engine.lookup_flat_kids_csr(
         pol_valid_u32.reshape(-1),
@@ -367,18 +447,20 @@ def _lookup_policy_and_baseline_edges(
         base_u32_stack = np.stack([entry[3] for entry in miss_entries], axis=0)
         b_cols = base_u32_stack.shape[1]
         miss_markets = cast(list[str] | None, [entry[2] for entry in miss_entries] if valid_markets is not None else None)
-        _, base_edge_s_np, base_edge_kid_np = mapping_engine.lookup_flat_kids_csr(
+        base_lens_np, base_edge_s_np, base_edge_kid_np = mapping_engine.lookup_flat_kids_csr(
             base_u32_stack.reshape(-1),
             use_initial=True,
             group_markets=miss_markets,
             group_size=b_cols,
         )
+        base_lens_2d_np = base_lens_np.reshape(len(miss_entries), b_cols)
         base_edge_m_np = base_edge_s_np // b_cols
         miss_quidx_gpu = torch.as_tensor([q_to_uidx[entry[1]] for entry in miss_entries], dtype=torch.int64, device=device)
         base_edge_m_gpu = torch.from_numpy(base_edge_m_np).to(device=device, non_blocking=True)
         base_edge_kid_gpu = torch.from_numpy(base_edge_kid_np).to(device=device, non_blocking=True)
         all_qk_gpu = torch.cat((pol_qk_gpu, (miss_quidx_gpu[base_edge_m_gpu] << 32) | base_edge_kid_gpu), dim=0)
     else:
+        base_lens_2d_np = np.empty((0, 0), dtype=np.int64)
         base_edge_m_np = base_edge_kid_np = np.empty(0, dtype=np.int64)
         all_qk_gpu = pol_qk_gpu
 
@@ -389,6 +471,7 @@ def _lookup_policy_and_baseline_edges(
         pol_edge_v_gpu,
         pol_edge_kid_gpu,
         miss_keys,
+        base_lens_2d_np,
         base_edge_m_np,
         base_edge_kid_np,
         unique_qk_gpu,
@@ -465,6 +548,7 @@ def score_batch_gpu_vectorized(
         pol_edge_v_gpu,
         pol_edge_kid_gpu,
         miss_keys,
+        base_lens_2d_np,
         base_edge_m_np,
         base_edge_kid_np,
         unique_qk_gpu,
@@ -484,6 +568,7 @@ def score_batch_gpu_vectorized(
     pm_sm_gpu, delta_stats = scorer.score_packed_qk_gpu(unique_queries, unique_qk_gpu)
     _populate_missing_baselines(
         miss_q_list=miss_keys,
+        base_lens_2d_np=base_lens_2d_np,
         base_edge_m_np=base_edge_m_np,
         base_edge_kid_np=base_edge_kid_np,
         pm_sm_gpu=pm_sm_gpu,
@@ -491,14 +576,26 @@ def score_batch_gpu_vectorized(
         baseline_kid_cache=baseline_kid_cache,
     )
 
+    is_cont_mode = gr_config.reward_mode == "continuous_relevance_unique"
     base_pm_list: list[frozenset[int]] = []
     base_sm_list: list[frozenset[int]] = []
+    base_p_pm_vals: list[float] = []
+    base_p_sm_vals: list[float] = []
+    base_mean_lens: list[float] = []
     for bkey in valid_bkeys:
         bset = baseline_kid_cache.get(bkey)
         if bset is None:
             raise KeyError(f"Missing baseline keyword set for key {bkey!r}")
         base_pm_list.append(bset.pm)
         base_sm_list.append(bset.sm)
+        if bset.total_unique_kids > 0:
+            inv_bu = 1.0 / float(bset.total_unique_kids)
+            base_p_pm_vals.append((bset.norm_pm_sum if is_cont_mode else float(len(bset.pm))) * inv_bu)
+            base_p_sm_vals.append((bset.norm_sm_sum if is_cont_mode else float(len(bset.sm))) * inv_bu)
+        else:
+            base_p_pm_vals.append(0.0)
+            base_p_sm_vals.append(0.0)
+        base_mean_lens.append(bset.mean_nonempty_bucket_len)
 
     (
         base_valid_np,
@@ -518,6 +615,9 @@ def score_batch_gpu_vectorized(
         pm_sm_pol=pm_sm_gpu[inv_all_gpu[:e_pol]],
         sorted_bpm_gpu=pack_vk_sorted(base_pm_list, device),
         sorted_bsm_gpu=pack_vk_sorted(base_sm_list, device),
+        base_p_pm_gpu=torch.as_tensor(base_p_pm_vals, dtype=torch.float64, device=device),
+        base_p_sm_gpu=torch.as_tensor(base_p_sm_vals, dtype=torch.float64, device=device),
+        base_mean_len_gpu=torch.as_tensor(base_mean_lens, dtype=torch.float64, device=device),
         gr_config=gr_config,
     )
 

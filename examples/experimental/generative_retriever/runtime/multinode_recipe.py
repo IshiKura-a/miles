@@ -123,7 +123,7 @@ def build_multinode_train_args(
             label_key=label_key,
             metadata_key=metadata_key,
         ),
-        build_optimizer_args(args.lr) + build_algorithm_args(),
+        build_optimizer_args(args.lr) + build_algorithm_args(ref_kl_coef=args.ref_kl_coef),
         [
             "--colocate",
             "--no-offload-train",

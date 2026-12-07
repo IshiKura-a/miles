@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -50,11 +51,35 @@ def _record_path(manifest: Manifest) -> Path:
 
 
 def check_resume(manifest: Manifest) -> None:
-    """Check the immutable record for this run."""
+    """Check the immutable record for this run (allowing monotonic num_rollout extension)."""
     path = _record_path(manifest)
-    previous = cast(Manifest, json.loads(path.read_text(encoding="utf-8")))
-    if _identity(previous) != _identity(manifest):
-        raise ValueError("Resume configuration differs from the original run")
+    if path.exists():
+        previous = cast(Manifest, json.loads(path.read_text(encoding="utf-8")))
+        if _identity(previous) != _identity(manifest):
+            raise ValueError("Resume configuration differs from the original run")
+        return
+    run_dir = Path(manifest["run_dir"])
+    cur_ident = _identity(manifest)
+    cur_gr_cfg = manifest["runtime_env"].get("GR_CONFIG_JSON", "")
+    with os.scandir(run_dir) as entries:
+        candidate_names = sorted(
+            entry.name
+            for entry in entries
+            if entry.name.startswith("manifest-") and entry.name.endswith(".json")
+        )
+    for name in candidate_names:
+        previous = cast(Manifest, json.loads((run_dir / name).read_text(encoding="utf-8")))
+        prev_ident = _identity(previous)
+        non_step_same = all(
+            prev_ident[k] == cur_ident[k] for k in _IDENTITY_KEYS if k != "num_rollout"
+        )
+        if (
+            non_step_same
+            and int(previous["num_rollout"]) <= int(manifest["num_rollout"])
+            and previous["runtime_env"].get("GR_CONFIG_JSON", "") == cur_gr_cfg
+        ):
+            return
+    raise FileNotFoundError(f"No compatible prior manifest found for resume in {run_dir}")
 
 
 def write_record(manifest: Manifest) -> tuple[Path, str]:

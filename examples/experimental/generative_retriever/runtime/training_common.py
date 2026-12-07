@@ -20,8 +20,10 @@ from examples.experimental.generative_retriever.runtime.gr_config import (
     DEFAULT_SGLANG_WATCHDOG_TIMEOUT_SECONDS,
     DEFAULT_UNIQUE_WEIGHT,
     Doc2kMode,
+    DocidDenomMode,
     GRConfig,
     UniqueAnnealMode,
+    WatermarkMode,
     parse_step_temperatures,
 )
 from examples.experimental.generative_retriever.utils.paths import absolute_path, symlink_target
@@ -103,6 +105,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
     tree_query_chunk_size: int = 128
     hbm_kw_memory_fraction: float = DEFAULT_HBM_KW_MEMORY_FRACTION
     market_filter: bool = False
+    docid_denom_mode: DocidDenomMode = "sqrt"
+    watermark_mode: WatermarkMode = "rollout"
+    ref_kl_coef: float = 0.0
     lr: float = 2e-6
     save_interval: int = 5
     resume: bool = False
@@ -122,6 +127,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
             tree_query_chunk_size=self.tree_query_chunk_size,
             hbm_kw_memory_fraction=self.hbm_kw_memory_fraction,
             market_filter=self.market_filter,
+            docid_denom_mode=self.docid_denom_mode,
+            watermark_mode=self.watermark_mode,
+            ref_kl_coef=self.ref_kl_coef,
         )
 
 
@@ -339,14 +347,24 @@ def build_optimizer_args(lr: float) -> list[str]:
     ]
 
 
-def build_algorithm_args() -> list[str]:
-    return [
+def build_algorithm_args(*, ref_kl_coef: float = 0.0) -> list[str]:
+    base = [
         "--advantage-estimator", "grpo", "--kl-coef", "0", "--kl-loss-coef", "0",
         "--entropy-coef", "0", "--observe-training-entropy",
         "--eps-clip", "0.2", "--eps-clip-high", "0.28",
         "--eps-clip-c", "3.0",
         "--use-rollout-logprobs", "--skip-actor-forward-only",
     ]
+    if ref_kl_coef > 0.0:
+        base.extend(
+            (
+                "--loss-type",
+                "custom_loss",
+                "--custom-loss-function-path",
+                "examples.experimental.generative_retriever.model.fsdp_policy.gr_policy_loss_function",
+            )
+        )
+    return base
 
 
 def build_sglang_args(

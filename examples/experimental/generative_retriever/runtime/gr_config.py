@@ -12,6 +12,8 @@ from typing import Literal, cast
 Doc2kMode = Literal["relevance_guided", "disabled"]
 UniqueAnnealMode = Literal["cosine", "linear", "none", "off"]
 AdvantageMode = Literal["pos_mean_quota", "pos_mean", "causal_tree"]
+DocidDenomMode = Literal["sqrt", "sat_base"]
+WatermarkMode = Literal["rollout", "base_ratchet"]
 RewardModeLiteral = Literal["discrete_relevance_unique", "continuous_relevance_unique"]
 
 DOC2K_MODES: tuple[Doc2kMode, ...] = ("relevance_guided", "disabled")
@@ -21,6 +23,8 @@ ADVANTAGE_MODES: tuple[AdvantageMode, ...] = (
     "pos_mean",
     "causal_tree",
 )
+DOCID_DENOM_MODES: tuple[DocidDenomMode, ...] = ("sqrt", "sat_base")
+WATERMARK_MODES: tuple[WatermarkMode, ...] = ("rollout", "base_ratchet")
 
 GR_CONFIG_ENV_VAR = "GR_CONFIG_JSON"
 DEFAULT_STEP_TEMPERATURES: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
@@ -75,6 +79,9 @@ class GRConfig:
     tree_query_chunk_size: int = 128
     hbm_kw_memory_fraction: float = DEFAULT_HBM_KW_MEMORY_FRACTION
     market_filter: bool = False
+    docid_denom_mode: DocidDenomMode = "sqrt"
+    watermark_mode: WatermarkMode = "rollout"
+    ref_kl_coef: float = 0.0
 
     def __post_init__(self) -> None:
         normalized_temps = parse_step_temperatures(self.step_temperatures)
@@ -85,6 +92,10 @@ class GRConfig:
             raise ValueError(f"Unsupported unique_anneal_mode: {self.unique_anneal_mode!r}")
         if self.advantage_mode not in ADVANTAGE_MODES:
             raise ValueError(f"Unsupported advantage_mode: {self.advantage_mode!r}")
+        if self.docid_denom_mode not in DOCID_DENOM_MODES:
+            raise ValueError(f"Unsupported docid_denom_mode: {self.docid_denom_mode!r}")
+        if self.watermark_mode not in WATERMARK_MODES:
+            raise ValueError(f"Unsupported watermark_mode: {self.watermark_mode!r}")
         if self.unique_weight_start < 0.0 or self.unique_weight_end < 0.0:
             raise ValueError("unique_weight_start and unique_weight_end must be non-negative")
         if not (0.0 <= self.unique_anneal_warmup_ratio < 1.0):
@@ -93,10 +104,17 @@ class GRConfig:
             raise ValueError("hbm_kw_memory_fraction must be in [0.0, 1.0)")
         if not isinstance(self.market_filter, bool):
             raise TypeError(f"market_filter must be a bool, got {type(self.market_filter)!r}")
+        if isinstance(self.ref_kl_coef, bool) or not math.isfinite(self.ref_kl_coef) or self.ref_kl_coef < 0.0:
+            raise ValueError(f"ref_kl_coef must be a finite non-negative float, got {self.ref_kl_coef!r}")
+        object.__setattr__(self, "ref_kl_coef", float(self.ref_kl_coef))
 
     @property
     def doc2k_disabled(self) -> bool:
         return self.doc2k_mode == "disabled"
+
+    @property
+    def has_ref_kl(self) -> bool:
+        return self.ref_kl_coef > 0.0
 
     def resolve_unique_weight(self, rollout_id: int, num_rollout: int) -> float:
         """Compute exact step ``unique_bonus`` weight from ``rollout_id`` (resume-invariant)."""

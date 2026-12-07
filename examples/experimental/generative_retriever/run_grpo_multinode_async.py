@@ -51,7 +51,9 @@ from examples.experimental.generative_retriever.reward.relevance_reward import (
 from examples.experimental.generative_retriever.runtime.gr_config import (
     ADVANTAGE_MODES,
     DOC2K_MODES,
+    DOCID_DENOM_MODES,
     UNIQUE_ANNEAL_MODES,
+    WATERMARK_MODES,
     apply_ray_keepalive_env,
 )
 from examples.experimental.generative_retriever.runtime.multinode_recipe import (
@@ -422,6 +424,9 @@ def main() -> None:
     parser.add_argument("--micro-batch-size", type=int, default=ScriptArgs.micro_batch_size)
     parser.add_argument("--hbm-kw-memory-fraction", type=float, default=ScriptArgs.hbm_kw_memory_fraction)
     parser.add_argument("--market-filter", action="store_true")
+    parser.add_argument("--docid-denom-mode", choices=DOCID_DENOM_MODES, default=ScriptArgs.docid_denom_mode)
+    parser.add_argument("--watermark-mode", choices=WATERMARK_MODES, default=ScriptArgs.watermark_mode)
+    parser.add_argument("--ref-kl-coef", type=float, default=ScriptArgs.ref_kl_coef)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
@@ -471,6 +476,9 @@ def main() -> None:
         micro_batch_size=cli.micro_batch_size,
         hbm_kw_memory_fraction=cli.hbm_kw_memory_fraction,
         market_filter=cli.market_filter,
+        docid_denom_mode=cli.docid_denom_mode,
+        watermark_mode=cli.watermark_mode,
+        ref_kl_coef=cli.ref_kl_coef,
     )
     args = build_multinode_recipe(
         cli.run_id,

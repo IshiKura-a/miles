@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import copy
 import os
 from pathlib import Path
 from typing import Any, cast
@@ -41,6 +43,7 @@ from examples.experimental.generative_retriever.services.mapping_staging import 
     save_static_mapping_snapshot,
     stage_local_mapping_dir,
 )
+from miles.backends.training_utils.loss_hub.losses import policy_loss_function
 from miles.utils.distributed_utils import get_gloo_group
 
 _INVALID_DOCID_LOGIT = -1.0e9
@@ -475,3 +478,23 @@ def build_gr_stage5_policy(checkpoint_path: str, args: Any, init_context) -> GRS
         pad_token_id=qwen_encoder.tokenizer.pad_token_id,
         constraint=constraint,
     )
+
+
+def gr_policy_loss_function(
+    args: Any,
+    batch: dict[str, Any],
+    logits: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Miles ``--custom-loss-function-path`` applying exact Stage5 ``k2`` KL loss when ``ref_kl_coef > 0``."""
+    gr_cfg = GRConfig.from_env()
+    if gr_cfg.has_ref_kl:
+        if batch.get("ref_log_probs") is None:
+            raise RuntimeError("GR ref_kl_coef > 0 requires ref_log_probs in training batch")
+        loss_args = copy.copy(args)
+        loss_args.use_kl_loss = True
+        loss_args.kl_loss_type = "k2"
+        loss_args.kl_loss_coef = gr_cfg.ref_kl_coef
+        loss_args.use_unbiased_kl = False
+        return policy_loss_function(loss_args, batch, logits, sum_of_sample_mean)
+    return policy_loss_function(args, batch, logits, sum_of_sample_mean)

@@ -68,6 +68,14 @@ def _unpack_compact_token_shard(
         device=current_device,
     )
     rollout_data["rollout_log_probs"] = list(lp_2d_gpu.unbind(0))
+    raw_ref_lp_2d = rollout_data.pop("ref_log_probs_2d", None)
+    if raw_ref_lp_2d is not None:
+        ref_lp_2d_gpu = torch.as_tensor(
+            raw_ref_lp_2d,
+            dtype=torch.float32,
+            device=current_device,
+        )
+        rollout_data["ref_log_probs"] = list(ref_lp_2d_gpu.unbind(0))
     rollout_data["response_lengths"] = [response_len] * n_samples
     rollout_data["truncated"] = torch.zeros(n_samples, dtype=torch.float32, device=current_device)
     rollout_data["sample_indices"] = range(base_idx, base_idx + n_samples)
