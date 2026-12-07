@@ -3618,7 +3618,8 @@ def validate_skip_actor_forward_only(args) -> None:
     assert args.train_backend in ("megatron", "fsdp"), f"{option} only supports megatron and fsdp"
     if args.train_backend == "fsdp":
         assert args.use_rollout_logprobs, f"{option} requires --use-rollout-logprobs with FSDP"
-    assert args.loss_type == "policy_loss", f"{option} only supports --loss-type policy_loss"
+    allowed_loss_types = ("policy_loss", "custom_loss") if args.train_backend == "fsdp" else ("policy_loss",)
+    assert args.loss_type in allowed_loss_types, f"{option} only supports --loss-type {', '.join(allowed_loss_types)}"
     assert args.compute_advantages_and_returns, f"{option} requires actor advantage computation"
 
     incompatible_options = [
