@@ -18,7 +18,10 @@
 
 1. **核心四指标与优先级**：
    - 仅聚焦四个指标：`PM Good Rate`、`PM Good Density`、`SM Good Rate`、`SM Good Density` 及其无条件全集小值侧下分位数。
-   - **优化优先级**：**`PM Good Rate > SM Good Rate > PM Good Density > SM Good Density`**（线上 `JIMUnified` 查表上限为 `MaxKeywordCount=1000, MaxListingCount=500`，随后 DE 内 `BANG / IntelliGene` 按校准模型 `GCQCv1.1` 分数排序截断为 `NA: EEM<=30, EPM<=500, SM<=270` [非 `NA`: `30 / 150 / 150`]，其中 `ThresholdEPM` 在 `NA` 为 `0.52`、非 `NA` 为 `0.75 ~ 0.999`，`ThresholdSM` 在 `NA` 为 `0.92`、非 `NA` 为 `0.95 ~ 0.999`；因此离线 `Density > 1000` 属于溢出，纯度 `Good Rate` 与高置信词质量才是核心增益来源）。
+   - **优化优先级**：**`PM Good Rate > SM Good Rate > PM Good Density > SM Good Density`**。线上实际截断链路顺序与模型口径如下：
+     1. **相关性模型版本**：线上当前运行 `GCQCv1.1`（`GCQCv1.1.WB.Calib.{EEM,PM,SM}.ini`），`GCQCv2.1` 尚未上线；离线 RL 训练与评测继续统一使用 `GCQCv2.1`。
+     2. **首道分路排序与阈值截断（`BANG / IntelliGene`）**：先对展开词按 `IntelliGene` 分数排序（`SortByIntelliGeneScore=true`），分别按各通道阈值（`ThresholdEEM`：`0.95` [部分市场 `0.98 ~ 0.999`]；`ThresholdEPM`：`NA` `0.52`，非 `NA` `0.75 ~ 0.999`；`ThresholdSM`：`NA` `0.92`，非 `NA` `0.95 ~ 0.999`）与通道上限截断并三路加和产出候选词（默认上限 `EEM<=30, EPM<=150, SM<=150` 合计 `<=330`；`Region:NA` 覆盖配置为 `EEM<=30, EPM<=500, SM<=270` 合计 `<=800`）。
+     3. **末道全局规模控制（`JIMUnified`）**：最后由 `JIMUnified`（`JIMIndexSettings=1000:500:0:asiv3globalindex2:85`，`EnableMarketTagFilter=true`）控制最终输出上限（`MaxKeywordCount=1000, MaxListingCount=500`）。因此单通道离线 `Density` 超出 `500 (EPM) / 270 (SM)`（非 `NA` 为 `150 / 150`）的部分属于溢出，有限检索束预算下的纯度 `Good Rate`、高分头部词质量及尾部稀疏查询零回退才是核心增益来源。
    - 分位数定义：所有分位数均取小值侧下分位（`P99` 对应最差 `1%` 分位 `q1%`，依次观察 `q1%`、`q2%`、`q3%`、`q5%`、`q10%`、`q25%`、`q50%`）。
 2. **准入红线与分支规范**：
    - **`PM` 与 `SM` 全线指标（包括 `Good Rate` 与 `Good Density`，涵盖均值、分层及任意下分位）均不允许相对 `baseline` 出现任何回退（Zero Regression）。**
