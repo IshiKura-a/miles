@@ -121,7 +121,7 @@ def resolve_hosts(text: str) -> tuple[list[str], list[str]]:
 
 def build_manifest(
     args: ScriptArgs, *, hosts: list[str], addresses: list[str],
-    validate_checkpoints: bool, resume: bool,
+    validate_checkpoints: bool, resume: bool, dataset_rows: int | None = None,
 ) -> Manifest:
     if not os.environ.get("WANDB_API_KEY"):
         raise RuntimeError("WANDB_API_KEY must be set for GRPO training")
@@ -141,8 +141,17 @@ def build_manifest(
     alias = run_dir / "prompt_data.jsonl"
     local_bundle = local_bundle_path(args.run_id)
     count = count_records(prompt)
-    if count != PROMPT_DATASET_ROWS:
-        raise ValueError(f"Expected {PROMPT_DATASET_ROWS} source rows, got {count}")
+    expected_rows = (
+        PROMPT_DATASET_ROWS
+        if dataset_rows is None and args.prompt_data == ScriptArgs.prompt_data
+        else dataset_rows
+    )
+    if expected_rows is not None and count != expected_rows:
+        raise ValueError(f"Expected {expected_rows} source rows, got {count}")
+    if count < args.rollout_batch_size:
+        raise ValueError(
+            f"Prompt dataset ({count} rows) smaller than rollout_batch_size ({args.rollout_batch_size})"
+        )
     if validate_checkpoints:
         if resume:
             validate_resume_checkpoint(checkpoint_dir)
@@ -411,6 +420,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hosts", default="node-0,node-1")
     parser.add_argument("--run-id", default=create_run_id())
+    parser.add_argument("--prompt-data", default=ScriptArgs.prompt_data)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--num-rollout", type=int)
     parser.add_argument("--save-interval", type=int, default=ScriptArgs.save_interval)
@@ -454,9 +464,13 @@ def main() -> None:
         parser.error("Manifest path and index are only accepted with an internal role")
     hosts, addresses = resolve_hosts(cli.hosts)
     pairs = len(hosts) // 2
+    prompt_path = absolute_path(os.path.expandvars(cli.prompt_data))
+    if not prompt_path.is_file():
+        parser.error(f"Prompt dataset is missing: {prompt_path}")
+    dataset_rows = count_records(prompt_path)
     try:
         target_rollouts = resolve_rollout_steps(
-            steps_per_epoch=steps_per_epoch(pairs),
+            steps_per_epoch=steps_per_epoch(pairs, dataset_rows=dataset_rows),
             epochs=cli.epochs,
             num_rollout=cli.num_rollout,
         )
@@ -464,6 +478,7 @@ def main() -> None:
         parser.error(str(exc))
     base_args = replace(
         ScriptArgs(),
+        prompt_data=cli.prompt_data,
         epochs=cli.epochs,
         save_interval=cli.save_interval,
         step_temperatures=cli.step_temperatures,
@@ -485,10 +500,12 @@ def main() -> None:
         pairs,
         target_rollouts,
         base_args=base_args,
+        dataset_rows=dataset_rows,
     )
     manifest = build_manifest(
         args, hosts=hosts, addresses=addresses,
         validate_checkpoints=not cli.dry_run, resume=cli.resume,
+        dataset_rows=dataset_rows,
     )
     if cli.dry_run:
         print(json.dumps({

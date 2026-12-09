@@ -44,12 +44,14 @@ MAX_STEPS_PER_PAIR = PROMPT_DATASET_ROWS // QUERIES_PER_STEP_PER_PAIR
 _SGLANG_CONCURRENCY_PER_PAIR = 16_384
 
 
-def steps_per_epoch(pairs: int) -> int:
+def steps_per_epoch(pairs: int, *, dataset_rows: int = PROMPT_DATASET_ROWS) -> int:
     if pairs <= 0:
         raise ValueError("pairs must be positive")
-    steps = MAX_STEPS_PER_PAIR // pairs
+    if dataset_rows <= 0:
+        raise ValueError("dataset_rows must be positive")
+    steps = (dataset_rows // QUERIES_PER_STEP_PER_PAIR) // pairs
     if steps < 1:
-        raise ValueError(f"Prompt dataset too small for {pairs} node pairs")
+        raise ValueError(f"Prompt dataset ({dataset_rows} rows) too small for {pairs} node pairs")
     return steps
 
 
@@ -59,11 +61,12 @@ def build_multinode_recipe(
     num_rollout: int,
     *,
     base_args: ScriptArgs | None = None,
+    dataset_rows: int = PROMPT_DATASET_ROWS,
 ) -> ScriptArgs:
     if not run_id or "/" in run_id or run_id in {".", ".."}:
         raise ValueError("run-id must be a nonempty directory name without slashes")
     resolved_rollout = resolve_rollout_steps(
-        steps_per_epoch=steps_per_epoch(pairs),
+        steps_per_epoch=steps_per_epoch(pairs, dataset_rows=dataset_rows),
         num_rollout=num_rollout,
     )
 
