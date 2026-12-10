@@ -213,6 +213,7 @@ R_discrete        = discrete_base + centered_unique
 ```
 
 - 默认训练模式（实现于 [gpu_batch_scorer.py](../../examples/experimental/generative_retriever/reward/gpu_batch_scorer.py)）；相关性水位 `p_ref_PM(q), p_ref_SM(q)` 与增量新词水位 `u_ref(q)` 均为当前 Rollout 512 桶去重唯一词池 $\mathcal{K}_{512}(q)$ 上的等权算术平均（无需外部参考模型的输出全集分母，仅需外部已知好词集 $B_{\text{PM}}(q), B_{\text{SM}}(q)$）；默认 `--unique-anneal-mode off`（不加 unique bonus，$w = 0.0$；如需启用增量奖励，支持切换 `none`、`cosine`、`linear` 并由 `--unique-weight-start` 指定初始权重，默认 `0.5`）；`--reward-mode` 可切换。
+- **线上真实 Retrieve 增量掩码索引（`--online-retrieve-index`，实现于 [online_retrieve_store.py](../../examples/experimental/generative_retriever/reward/online_retrieve_store.py)）**：传入预构建的 128-bit 键控只读 `mmap` CSR 目录（`gr-online-retrieve-csr-v1`，存储每个 `(query, market)` 线上真实多路召回词集与 `SLMGRv3Part25` 的 `uint32` 词 ID 交集 $R_{\text{online}}(q, m) \cap \mathcal{V}_{\text{SLMGR}}$）时，仅对命中该索引的训练样本以线上真实召回集判定 $U_{\text{PM}}, U_{\text{SM}}$ 并施加 `centered_unique` 奖励，对未包含线上检索日志的混合训练样本直接置 `unit_ub = 0.0`（等价于 $w_{\text{row}} = 0$，不回退 `Stage5` 伪造增量），同时保持 `Stage5` 基线的 `base_p_pm / base_p_sm / base_mean_len` 供 `base_ratchet` 与 `sat_base` 使用。
 
 ### `continuous_relevance_unique`
 

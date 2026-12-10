@@ -37,6 +37,11 @@ from examples.experimental.generative_retriever.index.id_text_mapping import COL
 from examples.experimental.generative_retriever.model.model_loading import (
     stage_local_model_dir,
 )
+from examples.experimental.generative_retriever.reward.online_retrieve_store import (
+    ONLINE_RETRIEVE_FILES,
+    is_online_retrieve_index_dir,
+    stage_local_online_retrieve_dir,
+)
 from examples.experimental.generative_retriever.reward.precompiled_keywords import (
     ensure_precompiled_keywords_staged,
 )
@@ -52,6 +57,7 @@ from examples.experimental.generative_retriever.runtime.gr_config import (
     ADVANTAGE_MODES,
     DOC2K_MODES,
     DOCID_DENOM_MODES,
+    GRConfig,
     UNIQUE_ANNEAL_MODES,
     WATERMARK_MODES,
     apply_ray_keepalive_env,
@@ -158,6 +164,13 @@ def build_manifest(
         elif (checkpoint_dir / "latest_checkpointed_iteration.txt").is_file():
             raise FileExistsError(f"Run directory already contains checkpoints; pass --resume: {run_dir}")
     gr_cfg = args.build_gr_config()
+    if gr_cfg.has_online_retrieve_index:
+        online_retrieve_dir = absolute_path(os.path.expandvars(gr_cfg.online_retrieve_index))
+        if "$" in os.fspath(online_retrieve_dir):
+            raise ValueError(f"online_retrieve_index contains an unresolved env var: {gr_cfg.online_retrieve_index}")
+        if not is_online_retrieve_index_dir(online_retrieve_dir):
+            raise FileNotFoundError(f"Incomplete online retrieve CSR index: {online_retrieve_dir}")
+        gr_cfg = replace(gr_cfg, online_retrieve_index=str(online_retrieve_dir))
     return {
         "run_id": args.run_id,
         "hosts": hosts,
@@ -234,6 +247,9 @@ def prepare_node_assets(manifest: Manifest) -> None:
     local_qwen = stage_local_model_dir(manifest["qwen_model"], "Qwen model")
     local_mapping = stage_local_mapping_dir(manifest["mapping"])
     ensure_precompiled_keywords_staged(local_mapping, manifest["mapping"])
+    gr_cfg = GRConfig.from_env(manifest["runtime_env"])
+    if gr_cfg.has_online_retrieve_index:
+        stage_local_online_retrieve_dir(gr_cfg.online_retrieve_index)
     stage_local_doc2k_state(
         run_dir / "checkpoints",
         resume="--load" in manifest["train_argv"],
@@ -272,9 +288,16 @@ def validate_run_cluster(manifest: Manifest) -> None:
         Path(manifest["checkpoint"]) / "pytorch_model.bin.index.json",
         Path(manifest["qwen_model"]) / "model.safetensors.index.json",
     )
+    gr_cfg = GRConfig.from_env(manifest["runtime_env"])
+    online_required = (
+        tuple((Path(gr_cfg.online_retrieve_index) / name, "f") for name in ONLINE_RETRIEVE_FILES)
+        if gr_cfg.has_online_retrieve_index
+        else ()
+    )
     required = (
         (Path(manifest["prompt_source"]), "f"),
         *((Path(manifest["mapping"]) / name, "f") for name in COLUMNAR_INDEX_FILES),
+        *online_required,
         (Path(sys.executable), "x"),
         (_REPO / ".venv/activate-rocm.sh", "f"),
     )
@@ -437,6 +460,7 @@ def main() -> None:
     parser.add_argument("--docid-denom-mode", choices=DOCID_DENOM_MODES, default=ScriptArgs.docid_denom_mode)
     parser.add_argument("--watermark-mode", choices=WATERMARK_MODES, default=ScriptArgs.watermark_mode)
     parser.add_argument("--ref-kl-coef", type=float, default=ScriptArgs.ref_kl_coef)
+    parser.add_argument("--online-retrieve-index", default=ScriptArgs.online_retrieve_index)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
@@ -494,6 +518,7 @@ def main() -> None:
         docid_denom_mode=cli.docid_denom_mode,
         watermark_mode=cli.watermark_mode,
         ref_kl_coef=cli.ref_kl_coef,
+        online_retrieve_index=cli.online_retrieve_index,
     )
     args = build_multinode_recipe(
         cli.run_id,

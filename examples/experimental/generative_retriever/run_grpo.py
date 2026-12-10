@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -22,6 +23,10 @@ if str(_MILES_REPO_ROOT) not in sys.path:
 
 from examples.experimental.generative_retriever.index.id_text_mapping import is_columnar_index_dir
 from examples.experimental.generative_retriever.model.model_loading import stage_local_model_dir
+from examples.experimental.generative_retriever.reward.online_retrieve_store import (
+    is_online_retrieve_index_dir,
+    stage_local_online_retrieve_dir,
+)
 from examples.experimental.generative_retriever.reward.precompiled_keywords import (
     ensure_precompiled_keywords_staged,
 )
@@ -233,6 +238,12 @@ def execute(args: ScriptArgs) -> None:
     staged_mapping = stage_local_mapping_dir(mapping)
     ensure_precompiled_keywords_staged(staged_mapping, mapping)
     local_mapping = str(staged_mapping)
+    if gr_cfg.has_online_retrieve_index:
+        online_dir = absolute_path(os.path.expandvars(gr_cfg.online_retrieve_index))
+        if not is_online_retrieve_index_dir(online_dir):
+            raise FileNotFoundError(f"Incomplete online retrieve CSR index: {online_dir}")
+        staged_online = stage_local_online_retrieve_dir(online_dir)
+        gr_cfg = replace(gr_cfg, online_retrieve_index=str(staged_online))
     stage_local_doc2k_state(checkpoint_dir, resume=args.resume)
     stage_local_relevance_source(relevance_source_path(relevance_model))
     local_relevance = stage_local_relevance_model(relevance_model)

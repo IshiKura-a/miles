@@ -20,6 +20,9 @@ from examples.experimental.generative_retriever.reward.in_process_protocol impor
     IN_PROCESS_METRIC_KEYS,
     baseline_cache_key,
 )
+from examples.experimental.generative_retriever.reward.online_retrieve_store import (
+    OnlineRetrieveStore,
+)
 from examples.experimental.generative_retriever.reward.precompiled_keywords import (
     BaselineKidSets,
     PackedPairScorer,
@@ -173,6 +176,7 @@ def _reduce_edge_metrics_gpu(
     base_p_sm_gpu: torch.Tensor,
     base_mean_len_gpu: torch.Tensor,
     gr_config: GRConfig,
+    has_unique_query_mask: torch.Tensor | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor]:
     device = pol_lens_gpu.device
     n_samples = n_valid * group_size
@@ -198,6 +202,10 @@ def _reduce_edge_metrics_gpu(
 
     u_pm = gpu_not_in_sorted(vk_pol_gpu, sorted_bpm_gpu)
     u_sm = gpu_not_in_sorted(vk_pol_gpu, sorted_bsm_gpu)
+    if has_unique_query_mask is not None:
+        edge_has_u = has_unique_query_mask[pol_edge_v_gpu]
+        u_pm = u_pm & edge_has_u
+        u_sm = u_sm & edge_has_u
     pm_u_el = u_pm & p_ok
     sm_u_el = u_sm & s_ok
     u_el = pm_u_el | sm_u_el
@@ -493,6 +501,7 @@ def score_batch_gpu_vectorized(
     base_hits: int,
     base_misses: int,
     gr_config: GRConfig,
+    online_retrieve_store: OnlineRetrieveStore | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, Doc2kVoteDelta]:
     """Score a batch of generated docID groups on GPU and return linear reward components + doc2k delta."""
     started = time.perf_counter()
@@ -586,8 +595,9 @@ def score_batch_gpu_vectorized(
         bset = baseline_kid_cache.get(bkey)
         if bset is None:
             raise KeyError(f"Missing baseline keyword set for key {bkey!r}")
-        base_pm_list.append(bset.pm)
-        base_sm_list.append(bset.sm)
+        if online_retrieve_store is None:
+            base_pm_list.append(bset.pm)
+            base_sm_list.append(bset.sm)
         if bset.total_unique_kids > 0:
             inv_bu = 1.0 / float(bset.total_unique_kids)
             base_p_pm_vals.append((bset.norm_pm_sum if is_cont_mode else float(len(bset.pm))) * inv_bu)
@@ -596,6 +606,18 @@ def score_batch_gpu_vectorized(
             base_p_pm_vals.append(0.0)
             base_p_sm_vals.append(0.0)
         base_mean_lens.append(bset.mean_nonempty_bucket_len)
+
+    if online_retrieve_store is not None:
+        has_unique_query_mask, online_vk_sorted_gpu = online_retrieve_store.lookup_batch_packed(
+            valid_bkeys,
+            device,
+        )
+        sorted_bpm_gpu = online_vk_sorted_gpu
+        sorted_bsm_gpu = online_vk_sorted_gpu
+    else:
+        has_unique_query_mask = None
+        sorted_bpm_gpu = pack_vk_sorted(base_pm_list, device)
+        sorted_bsm_gpu = pack_vk_sorted(base_sm_list, device)
 
     (
         base_valid_np,
@@ -613,12 +635,13 @@ def score_batch_gpu_vectorized(
         pol_edge_v_gpu=pol_edge_v_gpu,
         pol_edge_kid_gpu=pol_edge_kid_gpu,
         pm_sm_pol=pm_sm_gpu[inv_all_gpu[:e_pol]],
-        sorted_bpm_gpu=pack_vk_sorted(base_pm_list, device),
-        sorted_bsm_gpu=pack_vk_sorted(base_sm_list, device),
+        sorted_bpm_gpu=sorted_bpm_gpu,
+        sorted_bsm_gpu=sorted_bsm_gpu,
         base_p_pm_gpu=torch.as_tensor(base_p_pm_vals, dtype=torch.float64, device=device),
         base_p_sm_gpu=torch.as_tensor(base_p_sm_vals, dtype=torch.float64, device=device),
         base_mean_len_gpu=torch.as_tensor(base_mean_lens, dtype=torch.float64, device=device),
         gr_config=gr_config,
+        has_unique_query_mask=has_unique_query_mask,
     )
 
     if not gr_config.doc2k_disabled:

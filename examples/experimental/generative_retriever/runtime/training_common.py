@@ -108,6 +108,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     docid_denom_mode: DocidDenomMode = "sqrt"
     watermark_mode: WatermarkMode = "rollout"
     ref_kl_coef: float = 0.0
+    online_retrieve_index: str = ""
     lr: float = 2e-6
     save_interval: int = 5
     resume: bool = False
@@ -130,6 +131,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
             docid_denom_mode=self.docid_denom_mode,
             watermark_mode=self.watermark_mode,
             ref_kl_coef=self.ref_kl_coef,
+            online_retrieve_index=self.online_retrieve_index,
         )
 
 

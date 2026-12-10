@@ -82,6 +82,7 @@ class GRConfig:
     docid_denom_mode: DocidDenomMode = "sqrt"
     watermark_mode: WatermarkMode = "rollout"
     ref_kl_coef: float = 0.0
+    online_retrieve_index: str = ""
 
     def __post_init__(self) -> None:
         normalized_temps = parse_step_temperatures(self.step_temperatures)
@@ -107,6 +108,9 @@ class GRConfig:
         if isinstance(self.ref_kl_coef, bool) or not math.isfinite(self.ref_kl_coef) or self.ref_kl_coef < 0.0:
             raise ValueError(f"ref_kl_coef must be a finite non-negative float, got {self.ref_kl_coef!r}")
         object.__setattr__(self, "ref_kl_coef", float(self.ref_kl_coef))
+        if not isinstance(self.online_retrieve_index, str):
+            raise TypeError(f"online_retrieve_index must be a str, got {type(self.online_retrieve_index)!r}")
+        object.__setattr__(self, "online_retrieve_index", self.online_retrieve_index.strip())
 
     @property
     def doc2k_disabled(self) -> bool:
@@ -115,6 +119,10 @@ class GRConfig:
     @property
     def has_ref_kl(self) -> bool:
         return self.ref_kl_coef > 0.0
+
+    @property
+    def has_online_retrieve_index(self) -> bool:
+        return bool(self.online_retrieve_index)
 
     def resolve_unique_weight(self, rollout_id: int, num_rollout: int) -> float:
         """Compute exact step ``unique_bonus`` weight from ``rollout_id`` (resume-invariant)."""
