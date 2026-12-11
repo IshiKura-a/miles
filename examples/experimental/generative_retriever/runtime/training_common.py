@@ -16,6 +16,9 @@ from examples.experimental.generative_retriever.reward.relevance_reward import (
 )
 from examples.experimental.generative_retriever.runtime.gr_config import (
     AdvantageMode,
+    DEFAULT_ECPM_CLIP_MAX,
+    DEFAULT_ECPM_CLIP_MIN,
+    DEFAULT_EEM_THRESHOLD,
     DEFAULT_HBM_KW_MEMORY_FRACTION,
     DEFAULT_SGLANG_WATCHDOG_TIMEOUT_SECONDS,
     DEFAULT_UNIQUE_WEIGHT,
@@ -109,6 +112,11 @@ class ScriptArgs(U.ExecuteTrainConfig):
     watermark_mode: WatermarkMode = "rollout"
     ref_kl_coef: float = 0.0
     online_retrieve_index: str = ""
+    enable_eem_head: bool = False
+    eem_threshold: float = DEFAULT_EEM_THRESHOLD
+    keyword_ecpm_index: str = ""
+    ecpm_clip_min: float = DEFAULT_ECPM_CLIP_MIN
+    ecpm_clip_max: float = DEFAULT_ECPM_CLIP_MAX
     lr: float = 2e-6
     save_interval: int = 5
     resume: bool = False
@@ -132,6 +140,11 @@ class ScriptArgs(U.ExecuteTrainConfig):
             watermark_mode=self.watermark_mode,
             ref_kl_coef=self.ref_kl_coef,
             online_retrieve_index=self.online_retrieve_index,
+            enable_eem_head=self.enable_eem_head,
+            eem_threshold=self.eem_threshold,
+            keyword_ecpm_index=self.keyword_ecpm_index,
+            ecpm_clip_min=self.ecpm_clip_min,
+            ecpm_clip_max=self.ecpm_clip_max,
         )
 
 

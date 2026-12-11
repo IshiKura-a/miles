@@ -570,12 +570,12 @@ class GRLocalColocatedRolloutFn(BaseRolloutFn):
 
         prompts, raw_markets, _, start_sample_idx = self.data_source.pop_prompt_batch_with_markets(total_q)
         validated_markets: list[str] | None = None
-        if self.gr_config.market_filter:
+        if self.gr_config.requires_market_sideband:
             validated_markets = []
             for idx, mkt in enumerate(raw_markets):
                 if mkt is None or not mkt.strip():
                     raise ValueError(
-                        f"GR market_filter=True requires non-empty 'market' on every prompt sample (missing at {idx})"
+                        f"GR requires non-empty 'market' on every prompt sample when market_filter or keyword_ecpm_index is enabled (missing at {idx})"
                     )
                 validated_markets.append(mkt.strip().upper())
         futures = [

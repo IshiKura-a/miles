@@ -343,10 +343,10 @@ async def generate_group_samples(
         state._gr_config = gr_cfg
     sample_mkt: str | None = None
     query_key: str | None = None
-    if not evaluation and gr_cfg.market_filter:
+    if not evaluation and gr_cfg.requires_market_sideband:
         sample_mkt = extract_sample_market(first)
         if sample_mkt is None:
-            raise ValueError("GR market_filter=True requires non-empty 'market' on every training sample")
+            raise ValueError("GR requires non-empty 'market' on every training sample when market_filter or keyword_ecpm_index is enabled")
         query_key = extract_query_from_decoded_prompt(
             state.tokenizer.decode(prompt_ids, skip_special_tokens=False)
         )

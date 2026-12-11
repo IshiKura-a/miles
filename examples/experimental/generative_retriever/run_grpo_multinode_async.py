@@ -37,6 +37,11 @@ from examples.experimental.generative_retriever.index.id_text_mapping import COL
 from examples.experimental.generative_retriever.model.model_loading import (
     stage_local_model_dir,
 )
+from examples.experimental.generative_retriever.reward.keyword_ecpm_store import (
+    KEYWORD_ECPM_FILES,
+    is_keyword_ecpm_index_dir,
+    stage_local_keyword_ecpm_dir,
+)
 from examples.experimental.generative_retriever.reward.online_retrieve_store import (
     ONLINE_RETRIEVE_FILES,
     is_online_retrieve_index_dir,
@@ -171,6 +176,13 @@ def build_manifest(
         if not is_online_retrieve_index_dir(online_retrieve_dir):
             raise FileNotFoundError(f"Incomplete online retrieve CSR index: {online_retrieve_dir}")
         gr_cfg = replace(gr_cfg, online_retrieve_index=str(online_retrieve_dir))
+    if gr_cfg.has_keyword_ecpm_index:
+        keyword_ecpm_dir = absolute_path(os.path.expandvars(gr_cfg.keyword_ecpm_index))
+        if "$" in os.fspath(keyword_ecpm_dir):
+            raise ValueError(f"keyword_ecpm_index contains an unresolved env var: {gr_cfg.keyword_ecpm_index}")
+        if not is_keyword_ecpm_index_dir(keyword_ecpm_dir):
+            raise FileNotFoundError(f"Incomplete keyword eCPM index: {keyword_ecpm_dir}")
+        gr_cfg = replace(gr_cfg, keyword_ecpm_index=str(keyword_ecpm_dir))
     return {
         "run_id": args.run_id,
         "hosts": hosts,
@@ -250,6 +262,8 @@ def prepare_node_assets(manifest: Manifest) -> None:
     gr_cfg = GRConfig.from_env(manifest["runtime_env"])
     if gr_cfg.has_online_retrieve_index:
         stage_local_online_retrieve_dir(gr_cfg.online_retrieve_index)
+    if gr_cfg.has_keyword_ecpm_index:
+        stage_local_keyword_ecpm_dir(gr_cfg.keyword_ecpm_index)
     stage_local_doc2k_state(
         run_dir / "checkpoints",
         resume="--load" in manifest["train_argv"],
@@ -294,10 +308,16 @@ def validate_run_cluster(manifest: Manifest) -> None:
         if gr_cfg.has_online_retrieve_index
         else ()
     )
+    ecpm_required = (
+        tuple((Path(gr_cfg.keyword_ecpm_index) / name, "f") for name in KEYWORD_ECPM_FILES)
+        if gr_cfg.has_keyword_ecpm_index
+        else ()
+    )
     required = (
         (Path(manifest["prompt_source"]), "f"),
         *((Path(manifest["mapping"]) / name, "f") for name in COLUMNAR_INDEX_FILES),
         *online_required,
+        *ecpm_required,
         (Path(sys.executable), "x"),
         (_REPO / ".venv/activate-rocm.sh", "f"),
     )
@@ -461,6 +481,11 @@ def main() -> None:
     parser.add_argument("--watermark-mode", choices=WATERMARK_MODES, default=ScriptArgs.watermark_mode)
     parser.add_argument("--ref-kl-coef", type=float, default=ScriptArgs.ref_kl_coef)
     parser.add_argument("--online-retrieve-index", default=ScriptArgs.online_retrieve_index)
+    parser.add_argument("--enable-eem-head", action="store_true")
+    parser.add_argument("--eem-threshold", type=float, default=ScriptArgs.eem_threshold)
+    parser.add_argument("--keyword-ecpm-index", default=ScriptArgs.keyword_ecpm_index)
+    parser.add_argument("--ecpm-clip-min", type=float, default=ScriptArgs.ecpm_clip_min)
+    parser.add_argument("--ecpm-clip-max", type=float, default=ScriptArgs.ecpm_clip_max)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
@@ -519,6 +544,11 @@ def main() -> None:
         watermark_mode=cli.watermark_mode,
         ref_kl_coef=cli.ref_kl_coef,
         online_retrieve_index=cli.online_retrieve_index,
+        enable_eem_head=cli.enable_eem_head,
+        eem_threshold=cli.eem_threshold,
+        keyword_ecpm_index=cli.keyword_ecpm_index,
+        ecpm_clip_min=cli.ecpm_clip_min,
+        ecpm_clip_max=cli.ecpm_clip_max,
     )
     args = build_multinode_recipe(
         cli.run_id,

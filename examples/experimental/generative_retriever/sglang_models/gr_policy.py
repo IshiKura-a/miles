@@ -38,6 +38,10 @@ from examples.experimental.generative_retriever.reward.in_process_protocol impor
     pack_in_process_embedding,
     resolve_physical_gpu_id,
 )
+from examples.experimental.generative_retriever.reward.keyword_ecpm_store import (
+    KeywordEcpmStore,
+    stage_local_keyword_ecpm_dir,
+)
 from examples.experimental.generative_retriever.reward.online_retrieve_store import (
     OnlineRetrieveStore,
     stage_local_online_retrieve_dir,
@@ -71,6 +75,7 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
     _mapping_engine: ResidentMapping | None
     _pair_scorer: PackedPairScorer | None
     _online_retrieve_store: OnlineRetrieveStore | None
+    _keyword_ecpm_store: KeywordEcpmStore | None
 
     def __init__(
         self,
@@ -121,6 +126,7 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
             self._mapping_engine = None
         self._pair_scorer = None
         self._online_retrieve_store = None
+        self._keyword_ecpm_store = None
         self._baseline_kid_cache: LRUCache[str, BaselineKidSets] = LRUCache(32_768)
         self._market_reader = RolloutMarketReader()
         self._baseline_initialized = False
@@ -235,6 +241,19 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
                 self._online_retrieve_store.num_edges,
                 self._online_retrieve_store.path,
             )
+        if self.runtime_cfg.has_keyword_ecpm_index:
+            staged_ecpm_dir = stage_local_keyword_ecpm_dir(self.runtime_cfg.keyword_ecpm_index)
+            self._keyword_ecpm_store = KeywordEcpmStore(
+                staged_ecpm_dir,
+                expected_num_keywords=kw_store.num_keywords,
+            )
+            logger.info(
+                "[GR keyword ecpm] gpu=%d ready: markets=%d keywords=%d src=%s",
+                self._local_gpu_id,
+                self._keyword_ecpm_store.num_markets,
+                self._keyword_ecpm_store.num_mapping_keywords,
+                self._keyword_ecpm_store.path,
+            )
 
     def _extract_queries(self, input_ids: torch.Tensor, forward_batch: ForwardBatch) -> list[str | None] | None:
         tokenizer = self._qwen_tokenizer
@@ -247,7 +266,7 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
         return queries if any(q is not None for q in queries) else None
 
     def _resolve_batch_markets(self, queries: list[str | None], device: torch.device) -> list[str | None] | None:
-        if not self.runtime_cfg.market_filter:
+        if not self.runtime_cfg.requires_market_sideband:
             return None
         gpu_id = resolve_physical_gpu_id(device)
         mkt_map = self._market_reader.load(gpu_id)
@@ -380,6 +399,7 @@ class GRQwen3ForDocIDGeneration(Qwen3ForPooledOutput):
             base_misses=base_misses,
             gr_config=self.runtime_cfg,
             online_retrieve_store=self._online_retrieve_store,
+            keyword_ecpm_store=self._keyword_ecpm_store,
         )
         self._local_gpu_id = resolve_physical_gpu_id(device)
         if not self.runtime_cfg.doc2k_disabled:

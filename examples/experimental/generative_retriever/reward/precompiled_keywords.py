@@ -47,6 +47,12 @@ class BaselineKidSets:
     mean_nonempty_bucket_len: float = 1.0
     norm_pm_sum: float = 0.0
     norm_sm_sum: float = 0.0
+    eem: frozenset[int] = frozenset()
+    disc_eem_sum: float = 0.0
+    disc_pm_sum: float | None = None
+    disc_sm_sum: float | None = None
+    norm_eem_sum: float = 0.0
+    ecpm_v_ref: float = 0.0
 
 
 class PackedPairScorer(Protocol):
@@ -259,7 +265,7 @@ class FastPrecompileScorer:
         n_pairs = int(unique_qk_gpu.numel())
         if n_pairs == 0:
             return (
-                torch.empty((0, 2), dtype=torch.float32, device=self.device),
+                torch.empty((0, 3), dtype=torch.float32, device=self.device),
                 {"q_hits": 0, "q_misses": 0, "k_hits": 0},
             )
         q_gpu, q_hits, q_misses = self._encode_queries(unique_queries)
@@ -284,7 +290,7 @@ class FastPrecompileScorer:
         )
         if not valid_ok:
             raise RuntimeError("Official relevance model returned invalid scores")
-        return all_scores[:, 1:3], {
+        return all_scores[:, 0:3], {
             "q_hits": q_hits,
             "q_misses": q_misses,
             "k_hits": int(unique_kids_t.numel()),

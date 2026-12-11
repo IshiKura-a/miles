@@ -23,6 +23,10 @@ if str(_MILES_REPO_ROOT) not in sys.path:
 
 from examples.experimental.generative_retriever.index.id_text_mapping import is_columnar_index_dir
 from examples.experimental.generative_retriever.model.model_loading import stage_local_model_dir
+from examples.experimental.generative_retriever.reward.keyword_ecpm_store import (
+    is_keyword_ecpm_index_dir,
+    stage_local_keyword_ecpm_dir,
+)
 from examples.experimental.generative_retriever.reward.online_retrieve_store import (
     is_online_retrieve_index_dir,
     stage_local_online_retrieve_dir,
@@ -244,6 +248,12 @@ def execute(args: ScriptArgs) -> None:
             raise FileNotFoundError(f"Incomplete online retrieve CSR index: {online_dir}")
         staged_online = stage_local_online_retrieve_dir(online_dir)
         gr_cfg = replace(gr_cfg, online_retrieve_index=str(staged_online))
+    if gr_cfg.has_keyword_ecpm_index:
+        ecpm_dir = absolute_path(os.path.expandvars(gr_cfg.keyword_ecpm_index))
+        if not is_keyword_ecpm_index_dir(ecpm_dir):
+            raise FileNotFoundError(f"Incomplete keyword eCPM index: {ecpm_dir}")
+        staged_ecpm = stage_local_keyword_ecpm_dir(ecpm_dir)
+        gr_cfg = replace(gr_cfg, keyword_ecpm_index=str(staged_ecpm))
     stage_local_doc2k_state(checkpoint_dir, resume=args.resume)
     stage_local_relevance_source(relevance_source_path(relevance_model))
     local_relevance = stage_local_relevance_model(relevance_model)

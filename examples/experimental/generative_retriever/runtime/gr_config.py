@@ -31,6 +31,9 @@ DEFAULT_STEP_TEMPERATURES: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1
 DEFAULT_UNIQUE_WEIGHT = 0.5
 DEFAULT_SGLANG_WATCHDOG_TIMEOUT_SECONDS = 600
 DEFAULT_HBM_KW_MEMORY_FRACTION = 0.20
+DEFAULT_EEM_THRESHOLD = 0.99
+DEFAULT_ECPM_CLIP_MIN = 0.3
+DEFAULT_ECPM_CLIP_MAX = 1.3
 
 RAY_GRPC_KEEPALIVE_ENV: dict[str, str] = {
     "RAY_grpc_client_idle_timeout_ms": "36000000",
@@ -83,6 +86,11 @@ class GRConfig:
     watermark_mode: WatermarkMode = "rollout"
     ref_kl_coef: float = 0.0
     online_retrieve_index: str = ""
+    enable_eem_head: bool = False
+    eem_threshold: float = DEFAULT_EEM_THRESHOLD
+    keyword_ecpm_index: str = ""
+    ecpm_clip_min: float = DEFAULT_ECPM_CLIP_MIN
+    ecpm_clip_max: float = DEFAULT_ECPM_CLIP_MAX
 
     def __post_init__(self) -> None:
         normalized_temps = parse_step_temperatures(self.step_temperatures)
@@ -111,6 +119,32 @@ class GRConfig:
         if not isinstance(self.online_retrieve_index, str):
             raise TypeError(f"online_retrieve_index must be a str, got {type(self.online_retrieve_index)!r}")
         object.__setattr__(self, "online_retrieve_index", self.online_retrieve_index.strip())
+        if not isinstance(self.enable_eem_head, bool):
+            raise TypeError(f"enable_eem_head must be a bool, got {type(self.enable_eem_head)!r}")
+        if (
+            isinstance(self.eem_threshold, bool)
+            or not math.isfinite(self.eem_threshold)
+            or not (0.0 < self.eem_threshold <= 1.0)
+        ):
+            raise ValueError(f"eem_threshold must be in (0.0, 1.0], got {self.eem_threshold!r}")
+        object.__setattr__(self, "eem_threshold", float(self.eem_threshold))
+        if not isinstance(self.keyword_ecpm_index, str):
+            raise TypeError(f"keyword_ecpm_index must be a str, got {type(self.keyword_ecpm_index)!r}")
+        object.__setattr__(self, "keyword_ecpm_index", self.keyword_ecpm_index.strip())
+        if (
+            isinstance(self.ecpm_clip_min, bool)
+            or isinstance(self.ecpm_clip_max, bool)
+            or not math.isfinite(self.ecpm_clip_min)
+            or not math.isfinite(self.ecpm_clip_max)
+            or self.ecpm_clip_min < 0.0
+            or self.ecpm_clip_min >= self.ecpm_clip_max
+        ):
+            raise ValueError(
+                f"Require 0 <= ecpm_clip_min < ecpm_clip_max, got "
+                f"({self.ecpm_clip_min!r}, {self.ecpm_clip_max!r})"
+            )
+        object.__setattr__(self, "ecpm_clip_min", float(self.ecpm_clip_min))
+        object.__setattr__(self, "ecpm_clip_max", float(self.ecpm_clip_max))
 
     @property
     def doc2k_disabled(self) -> bool:
@@ -123,6 +157,14 @@ class GRConfig:
     @property
     def has_online_retrieve_index(self) -> bool:
         return bool(self.online_retrieve_index)
+
+    @property
+    def has_keyword_ecpm_index(self) -> bool:
+        return bool(self.keyword_ecpm_index)
+
+    @property
+    def requires_market_sideband(self) -> bool:
+        return self.market_filter or self.has_keyword_ecpm_index
 
     def resolve_unique_weight(self, rollout_id: int, num_rollout: int) -> float:
         """Compute exact step ``unique_bonus`` weight from ``rollout_id`` (resume-invariant)."""

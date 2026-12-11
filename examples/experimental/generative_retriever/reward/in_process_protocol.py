@@ -66,6 +66,10 @@ IN_PROCESS_METRIC_KEYS: tuple[str, ...] = (
     "cache_delta/query_features/misses",
     "cache_delta/keyword_features/hits",
     "cache_delta/keyword_features/misses",
+    "eem_score",
+    "eem_pass",
+    "ecpm_eta_mean",
+    "ecpm_dead_rate",
 )
 
 

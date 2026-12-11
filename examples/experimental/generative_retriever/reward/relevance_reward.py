@@ -12,8 +12,11 @@ from examples.experimental.generative_retriever.runtime.gr_config import GRConfi
 RewardMode = Literal["continuous_relevance_unique", "discrete_relevance_unique"]
 REWARD_MODES: tuple[RewardMode, ...] = ("continuous_relevance_unique", "discrete_relevance_unique")
 
+EEM_THRESHOLD = 0.99
 PM_THRESHOLD = 0.58
 SM_THRESHOLD = 0.82
+DEFAULT_ECPM_CLIP_MIN = 0.3
+DEFAULT_ECPM_CLIP_MAX = 1.3
 DEFAULT_TRAIN_GROUP_SIZE = 512
 DEFAULT_EVAL_GROUP_SIZE = 64
 DEFAULT_EVAL_BATCH_SIZE = 1024
