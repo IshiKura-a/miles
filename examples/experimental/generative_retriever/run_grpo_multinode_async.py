@@ -463,6 +463,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hosts", default="node-0,node-1")
     parser.add_argument("--run-id", default=create_run_id())
+    parser.add_argument("--id-mapping", default=ScriptArgs.id_mapping)
     parser.add_argument("--prompt-data", default=ScriptArgs.prompt_data)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--num-rollout", type=int)
@@ -527,6 +528,7 @@ def main() -> None:
         parser.error(str(exc))
     base_args = replace(
         ScriptArgs(),
+        id_mapping=cli.id_mapping,
         prompt_data=cli.prompt_data,
         epochs=cli.epochs,
         save_interval=cli.save_interval,
