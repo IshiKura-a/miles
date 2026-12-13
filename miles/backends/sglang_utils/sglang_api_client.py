@@ -62,23 +62,21 @@ async def wait_server_healthy(server_url, api_key):
 class SGLangApiClient:
     server_url: str
 
-    async def _make_request(self, endpoint: str, payload: dict | None = None):
-        """Make a POST request to the specified endpoint with the given payload.
-
-        Args:
-            endpoint: The API endpoint to call
-            payload: The JSON payload to send (default: empty dict)
-
-        Returns:
-            The JSON response from the server
-        """
+    async def _post_raw(
+        self,
+        endpoint: str,
+        payload: dict | None = None,
+        *,
+        close_connection: bool = False,
+    ) -> tuple[httpx.Response, int]:
         url = f"{self.server_url}/{endpoint}"
         body = payload or {}
+        headers = {"Connection": "close"} if close_connection else None
         attempt = 1
         while True:
             try:
-                response = await GeneralHttpClientProvider.client().post(url, json=body)
-                break
+                response = await GeneralHttpClientProvider.client().post(url, json=body, headers=headers)
+                return response, attempt
             except httpx.TransportError as exc:
                 if attempt >= _POST_MAX_ATTEMPTS:
                     raise
@@ -93,6 +91,44 @@ class SGLangApiClient:
                 )
                 await asyncio.sleep(delay)
                 attempt += 1
+
+    async def _make_request(
+        self,
+        endpoint: str,
+        payload: dict | None = None,
+        *,
+        close_connection: bool = False,
+        idempotent_retry_400: str | None = None,
+    ):
+        """Make a POST request to the specified endpoint with the given payload.
+
+        Args:
+            endpoint: The API endpoint to call
+            payload: The JSON payload to send (default: empty dict)
+            close_connection: Send ``Connection: close`` to avoid pooled keep-alive races
+            idempotent_retry_400: Substring of a 400 body indicating prior attempt already applied
+
+        Returns:
+            The JSON response from the server
+        """
+        response, attempt = await self._post_raw(
+            endpoint,
+            payload,
+            close_connection=close_connection,
+        )
+        if (
+            attempt > 1
+            and idempotent_retry_400 is not None
+            and response.status_code == 400
+            and idempotent_retry_400 in response.text
+        ):
+            logger.warning(
+                "POST %s/%s succeeded on prior attempt before transport error; treating retry 400 as success: %s",
+                self.server_url,
+                endpoint,
+                response.text,
+            )
+            return {"success": True}
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as e:
@@ -254,7 +290,10 @@ class SGLangApiClient:
         last_message = None
         for _ in range(60):
             try:
-                response = await GeneralHttpClientProvider.client().get(f"{self.server_url}/flush_cache")
+                response = await GeneralHttpClientProvider.client().get(
+                    f"{self.server_url}/flush_cache",
+                    headers={"Connection": "close"},
+                )
                 if response.status_code == 200:
                     break
                 last_message = response.text
@@ -280,7 +319,7 @@ class SGLangApiClient:
             {"lora_name": lora_name, "config_dict": config_dict, "pinned": pinned},
         )
 
-    async def release_memory_occupation(self, tags: list[str] = None):
+    async def release_memory_occupation(self, tags: list[str] | None = None):
         """Release memory occupation. Available tags: weights, kv_cache."""
         await self.flush_cache()
         return await self._make_request(
@@ -288,7 +327,7 @@ class SGLangApiClient:
             {"tags": tags},
         )
 
-    async def resume_memory_occupation(self, tags: list[str] = None):
+    async def resume_memory_occupation(self, tags: list[str] | None = None):
         """
         Available tags for multi-stage resume: weights, kv_cache
         """
@@ -389,15 +428,12 @@ class SGLangApiClient:
         )
 
     async def pause_generation(self, mode: str = "retract"):
-        response = await GeneralHttpClientProvider.client().post(
-            f"{self.server_url}/pause_generation",
-            json={"mode": mode},
-        )
+        response, _ = await self._post_raw("pause_generation", {"mode": mode}, close_connection=True)
         response.raise_for_status()
         return response
 
     async def continue_generation(self):
-        response = await GeneralHttpClientProvider.client().post(f"{self.server_url}/continue_generation", json={})
+        response, _ = await self._post_raw("continue_generation", {}, close_connection=True)
         response.raise_for_status()
         return response
 
@@ -405,7 +441,12 @@ class SGLangApiClient:
         """Open a weight-update session on the engine. sync_base=False declares an
         adapter-only session (no quant unpack; base tensors rejected)."""
         try:
-            return await self._make_request("begin_weight_update", {"selector": selector, "sync_base": sync_base})
+            return await self._make_request(
+                "begin_weight_update",
+                {"selector": selector, "sync_base": sync_base},
+                close_connection=True,
+                idempotent_retry_400="a weight-update session is already open",
+            )
         except httpx.HTTPStatusError as error:
             if error.response.status_code != 404:
                 raise
@@ -416,7 +457,12 @@ class SGLangApiClient:
         """Close the weight-update session: re-finalize base weights (sync_base
         sessions) and apply the streamed LoRA stash."""
         try:
-            return await self._make_request("end_weight_update", {"expected_lora_checksums": expected_lora_checksums})
+            return await self._make_request(
+                "end_weight_update",
+                {"expected_lora_checksums": expected_lora_checksums},
+                close_connection=True,
+                idempotent_retry_400="no weight-update session is open",
+            )
         except httpx.HTTPStatusError as error:
             if error.response.status_code != 404:
                 raise
