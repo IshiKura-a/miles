@@ -73,16 +73,26 @@ class PackedPairScorer(Protocol):
     ) -> tuple[torch.Tensor, dict[str, int]]: ...
 
 
+def _expected_mapping_keywords(staged_map_dir: Path) -> int | None:
+    flags_p = staged_map_dir / "kw_mkt_flags.u8.npy"
+    if flags_p.is_file():
+        arr = np.load(flags_p, mmap_mode="r")
+        return int(arr.shape[0])
+    return None
+
+
 def resolve_precompiled_kw_paths(
     staged_map_dir: Path,
     original_map_dir: str | Path,
 ) -> tuple[Path, Path]:
     """Locate and validate precompiled keyword feature files for the active index."""
+    expected_num_kw = _expected_mapping_keywords(staged_map_dir)
+    shared_scratch = Path("/scratch/gr_kw_precompile")
     raw_candidates = (
-        Path("/scratch/gr_kw_precompile"),
         staged_map_dir.resolve(),
         resolve_mapping_origin_dir(staged_map_dir),
         resolve_mapping_origin_dir(original_map_dir),
+        shared_scratch,
     )
     candidates = list(dict.fromkeys(raw_candidates))
     for folder in candidates:
@@ -94,7 +104,15 @@ def resolve_precompiled_kw_paths(
                 raise ValueError(
                     f"Precompiled keyword commit mismatch in {meta_p}: {meta.get('graphene_commit')}"
                 )
-            expected_bytes = int(meta["num_keywords"]) * GRAPHENE_NUM_TOKENS * GRAPHENE_FEATURE_DIM * 2
+            num_kw = int(meta["num_keywords"])
+            if expected_num_kw is not None and num_kw != expected_num_kw:
+                if folder == shared_scratch:
+                    continue
+                raise ValueError(
+                    f"Precompiled keyword count mismatch in {meta_p}: "
+                    f"expected {expected_num_kw}, got {num_kw}"
+                )
+            expected_bytes = num_kw * GRAPHENE_NUM_TOKENS * GRAPHENE_FEATURE_DIM * 2
             if bin_p.stat().st_size != expected_bytes:
                 raise ValueError(
                     f"Precompiled keyword file size mismatch in {bin_p}: "

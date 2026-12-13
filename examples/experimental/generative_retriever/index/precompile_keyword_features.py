@@ -15,6 +15,7 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import queue
+import shutil
 import threading
 import time
 from typing import Any
@@ -407,7 +408,7 @@ def run_verify_assembled(args: argparse.Namespace) -> None:
         shape=(total_rows, GRAPHENE_NUM_TOKENS, GRAPHENE_FEATURE_DIM),
     )
 
-    probe_ids = [0, 1, total_rows - 1]
+    probe_ids = [0, 1, total_rows - 1, *getattr(args, "extra_probe_ids", [])]
     for s in range(1, args.num_shards):
         boundary = (total_rows * s) // args.num_shards
         probe_ids.extend([boundary - 1, boundary, boundary + 1])
@@ -460,6 +461,157 @@ def run_verify_assembled(args: argparse.Namespace) -> None:
     (Path(args.output_dir) / PRECOMPILED_KW_META_NAME).write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
 
 
+def _verify_keyword_prefix_exact(base_kw_col: pa.ChunkedArray, ext_kw_col: pa.ChunkedArray) -> int:
+    n_base = len(base_kw_col)
+    n_total = len(ext_kw_col)
+    if n_total < n_base:
+        raise ValueError(f"Extended keyword count ({n_total}) is smaller than base ({n_base})")
+    step = 4_194_304
+    for pos in range(0, n_base, step):
+        length = min(step, n_base - pos)
+        if not base_kw_col.slice(pos, length).equals(ext_kw_col.slice(pos, length)):
+            raise ValueError(f"Extended mapping keyword prefix diverges from base in slice [{pos}, {pos + length})")
+    return n_base
+
+
+def _run_gpu_workers_range(
+    *,
+    staged_map_dir: Path,
+    staged_rel_model: str,
+    staged_rel_src: Path,
+    target_bin_path: Path,
+    file_row_origin: int,
+    range_start: int,
+    range_end: int,
+    gpus: str,
+    batch_size: int,
+    prep_threads: int,
+    label: str,
+) -> float:
+    range_rows = range_end - range_start
+    if range_rows <= 0:
+        return 0.0
+    gpu_ids = [int(x) for x in gpus.split(",") if x.strip()]
+    n_gpus = len(gpu_ids)
+    ctx = mp.get_context("spawn")
+    status_dict = ctx.Manager().dict()
+    procs: list[Any] = []
+    t0 = time.perf_counter()
+
+    for idx, gpu_id in enumerate(gpu_ids):
+        g_start = range_start + (range_rows * idx) // n_gpus
+        g_end = range_start + (range_rows * (idx + 1)) // n_gpus
+        if g_end <= g_start:
+            continue
+        proc = ctx.Process(
+            target=_gpu_shard_worker,
+            args=(
+                gpu_id,
+                str(staged_map_dir),
+                staged_rel_model,
+                str(staged_rel_src),
+                str(target_bin_path),
+                file_row_origin,
+                g_start,
+                g_end,
+                batch_size,
+                prep_threads,
+                status_dict,
+            ),
+        )
+        proc.start()
+        procs.append(proc)
+
+    while any(p.is_alive() for p in procs):
+        for p in procs:
+            if p.exitcode not in (None, 0):
+                for other in procs:
+                    if other.is_alive():
+                        other.terminate()
+                raise RuntimeError(f"GPU worker exited with code {p.exitcode}")
+        time.sleep(15.0)
+        snap = dict(status_dict)
+        if snap:
+            done_sum = sum(v[0] for v in snap.values())
+            rate_sum = sum(v[2] for v in snap.values())
+            max_eta = max(v[3] for v in snap.values())
+            logger.info(
+                "[%s] %d/%d (%.1f%%) node_rate=%.0f kw/s max_gpu_eta=%.0fs",
+                label,
+                done_sum,
+                range_rows,
+                100.0 * done_sum / max(1, range_rows),
+                rate_sum,
+                max_eta,
+            )
+
+    for p in procs:
+        p.join()
+        if p.exitcode != 0:
+            raise RuntimeError(f"GPU worker exited with code {p.exitcode}")
+    return time.perf_counter() - t0
+
+
+def run_extend(args: argparse.Namespace) -> None:
+    staged_base_map = stage_local_mapping_dir(args.base_mapping_dir)
+    staged_ext_map = stage_local_mapping_dir(args.mapping_dir)
+    staged_rel_src = stage_local_relevance_source(relevance_source_path(args.relevance_model))
+    staged_rel_model = stage_local_relevance_model(args.relevance_model)
+
+    base_kw_col = load_keyword_table(staged_base_map)
+    ext_kw_col = load_keyword_table(staged_ext_map)
+    n_base = _verify_keyword_prefix_exact(base_kw_col, ext_kw_col)
+    n_total = len(ext_kw_col)
+    del base_kw_col, ext_kw_col
+
+    base_pre_dir = Path(args.base_precompiled_dir)
+    base_bin = base_pre_dir / PRECOMPILED_KW_BIN_NAME
+    base_meta = json.loads((base_pre_dir / PRECOMPILED_KW_META_NAME).read_text(encoding="utf-8"))
+    if base_meta.get("graphene_commit") != EXPECTED_GRAPHENE_COMMIT:
+        raise ValueError(f"Base precompiled commit mismatch: {base_meta.get('graphene_commit')}")
+    if int(base_meta["num_keywords"]) != n_base:
+        raise ValueError(f"Base precompiled count ({base_meta['num_keywords']}) != base mapping ({n_base})")
+    row_bytes = GRAPHENE_NUM_TOKENS * GRAPHENE_FEATURE_DIM * 2
+    expected_base_bytes = n_base * row_bytes
+    if base_bin.stat().st_size != expected_base_bytes:
+        raise ValueError(f"Base binary byte mismatch: {base_bin.stat().st_size} != {expected_base_bytes}")
+
+    if not args.skip_verify:
+        verify_equivalence(staged_ext_map, staged_rel_model, staged_rel_src, args.batch_size)
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_bin = out_dir / PRECOMPILED_KW_BIN_NAME
+    total_bytes = n_total * row_bytes
+    logger.info("[extend] copying %d base rows (%.2f GiB) -> %s", n_base, expected_base_bytes / 1024**3, out_bin)
+    with base_bin.open("rb") as f_src, out_bin.open("wb") as f_dst:
+        shutil.copyfileobj(f_src, f_dst, length=64 * 1024 * 1024)
+        f_dst.truncate(total_bytes)
+
+    elapsed = _run_gpu_workers_range(
+        staged_map_dir=staged_ext_map,
+        staged_rel_model=staged_rel_model,
+        staged_rel_src=staged_rel_src,
+        target_bin_path=out_bin,
+        file_row_origin=0,
+        range_start=n_base,
+        range_end=n_total,
+        gpus=args.gpus,
+        batch_size=args.batch_size,
+        prep_threads=args.prep_threads,
+        label="extend-delta",
+    )
+    logger.info("[extend] encoded %d delta rows in %.2fs; running full verification", n_total - n_base, elapsed)
+    verify_args = argparse.Namespace(
+        mapping_dir=args.mapping_dir,
+        relevance_model=args.relevance_model,
+        output_dir=args.output_dir,
+        num_shards=args.num_shards,
+        extra_probe_ids=[max(0, n_base - 1), min(n_total - 1, n_base), min(n_total - 1, n_base + 1)],
+    )
+    run_verify_assembled(verify_args)
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -482,11 +634,25 @@ def main() -> None:
     p_ver.add_argument("--output-dir", required=True)
     p_ver.add_argument("--num-shards", type=int, default=4)
 
+    p_ext = sub.add_parser("extend")
+    p_ext.add_argument("--base-mapping-dir", required=True)
+    p_ext.add_argument("--base-precompiled-dir", required=True)
+    p_ext.add_argument("--mapping-dir", required=True)
+    p_ext.add_argument("--relevance-model", required=True)
+    p_ext.add_argument("--output-dir", required=True)
+    p_ext.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
+    p_ext.add_argument("--batch-size", type=int, default=8192)
+    p_ext.add_argument("--prep-threads", type=int, default=3)
+    p_ext.add_argument("--num-shards", type=int, default=4)
+    p_ext.add_argument("--skip-verify", action="store_true")
+
     args = parser.parse_args()
     if args.cmd == "shard":
         run_shard(args)
     elif args.cmd == "verify-assembled":
         run_verify_assembled(args)
+    elif args.cmd == "extend":
+        run_extend(args)
 
 
 if __name__ == "__main__":

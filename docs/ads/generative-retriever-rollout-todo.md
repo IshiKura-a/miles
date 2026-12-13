@@ -163,6 +163,10 @@ uv run --env-file .env python -m examples.experimental.generative_retriever.inde
   --output "$cosmos_data_path/local/User/zihao/online_rl/gr_offline_syn/index/slmgrv3_part25_na_intl_20261028_20261029"
 ```
 
+3. **同源 `SALLTAListing` 统一列式索引与增量预编译扩展**：
+   - 由 [build_ta_listing_unified_index.py](../../examples/experimental/generative_retriever/index/build_ta_listing_unified_index.py) 在原 `slmgrv3_part25_na_intl_20261028_20261029`（`265,127,714` 词，`88,527,153` 个唯一 `docid`）基础上，合并同日同源 `asiv3globalindex2` 快照 `asiindex_mapping20261028170500.tsv` 的全部 `171,014,945` 行 `SALLTAListing` 边：原 `0 .. 265,127,713` 词条与 `markets` 原样保留，新增 `17,306,205` 个唯一 `SALLTAListing` 词按序追加至 `265,127,714 .. 282,433,918`（`markets="ALL"` 对齐线上 `JIMUnified` 全市场放行语义，分市场活跃供给由 `KeywordEcpmStore` 的 `v == 0 -> eta = 0.0` 控制），得到统一索引 `slmgrv3_part25_ta_listing_20261028_20261029`（共 `282,433,919` 词、`101,578,542` 个唯一 `docid` [含 `13,051,389` 个新增 `0-KW` 直出 `Listing` 桶]、`593,334,392` 对唯一映射）。
+   - 由 [precompile_keyword_features.py](../../examples/experimental/generative_retriever/index/precompile_keyword_features.py) 的 `extend` 子命令校验前缀一致性后仅对新增 `17,306,205` 词做 8 卡增量 `GCQCv2.1 Large` `bf16` 编码并完成全范围等价性抽检；同步由 [build_keyword_ecpm_index.py](../../examples/experimental/generative_retriever/index/build_keyword_ecpm_index.py) 构建配套 16 市场 `eCPM` 表 `keyword_ecpm_ta_listing_16mkt_20261107_20261206`。
+
 ## Reward
 
 | 评分头 | 输出索引 | 阈值 |
