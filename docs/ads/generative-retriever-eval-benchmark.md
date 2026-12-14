@@ -1147,8 +1147,8 @@
 2. **`sat_base` 分母抵消机制复盘（为什么索引级并入 Listing 推不动混合桶）**：
    - 底表核查显示，原有 `8,853 万` 个 Keyword 桶中 **`87.12%`（`7,713 万` 桶）无任何新增 `SALLTAListing` 边**（纯词小桶，均长 `3.86`）；仅 **`12.88%`（`1,140 万` 个混合大桶）** 新增了 `6,764 万` 条边（桶均边数从 `16.31` 增至 `22.24`），另有 `1,305 万` 个纯 Listing 小桶。
    - 在 `sat_base` 分母 $\sqrt{|d|(1 + (|d|-1)/\kappa)}$ 下，当 $|d| \gg \kappa$（如 `16 -> 22`）时分母近似正比于 $|d|$，桶奖励趋近于**桶内边均值**而非总和。向混合大桶并入同分布的 `SALLTAListing` 边使分子分母同比例放大，桶奖励不变甚至略被稀释，同时 `87.12%` 纯词无 Listing 桶不受任何惩罚，因此无法产生偏向混合桶的有效梯度。
-3. **上线候选结论（推荐 `eem-ecpm`）**：
-   - 依据奥卡姆剃刀原则，`talist-eem95` 引入的跨表拼接与增量预编译管线未带来显著净收益，不纳入默认主线；推荐以架构最简洁、首要指标 Keyword `PM Good Rate` 更高（`+1.0pt`）的 **`eem-ecpm` (`abl-dedup18m-eem-ecpm-3ep`, `Step 855`)** 作为线上 Flight 首选验证模型。
-   - 同时需明确静态词级 `eCPM` 的边界：它不区分 `EEM / PM / SM` 匹配方式且不反映真实上屏率（`IY`），后续如需在离线直接评估双通道 `IY / RPM` 保底能力，应采用固定评测集上的 `SelectionDailyView` 历史真实曝光与真实收入召回率（`Logged Impression / Revenue Recall`）。
+3. **上线导出记录（选用 `talist-eem95`）**：
+   - 选定 **`talist-eem95` (`abl-dedup18m-talist-eem95-ecpm-3ep`, `Step 855`)** 导出为标准 `SLMv3` 双分片权重格式用于线上 Flight 验证，导出路径为 `$cosmos_data_path/local/User/zihao/online_rl/gr_offline_syn/abl-dedup18m-talist-eem95-ecpm-3ep/exported/checkpoint-855`（`517` 个张量，`442` 个策略更新张量与 `3` 个绑定词嵌入别名已同步，独立推理冒烟验证通过）。
+   - 同时明确静态词级 `eCPM` 的边界：它不区分 `EEM / PM / SM` 匹配方式且不反映真实上屏率（`IY`），后续如需在离线直接评估双通道 `IY / RPM` 保底能力，应采用固定评测集上的 `SelectionDailyView` 历史真实曝光与真实收入召回率（`Logged Impression / Revenue Recall`）。
 
 
